@@ -35,6 +35,14 @@ enum class MMStrategy {
     ADAPTIVE_SPREAD
 };
 
+// How the market maker turns its signals into a quote center.
+enum class MMEstimator {
+    SIGNAL,        // latest signal + bias, no memory (the original model)
+    BAYES_FILTER,  // posterior mean of p from all signals and all order flow,
+                   // believing its own bias is zero (bayes_estimator.hpp)
+    BAYES_LEARN    // as BAYES_FILTER, but also learns its own bias
+};
+
 struct Order {
     std::size_t id = 0;
     TraderType trader_type = TraderType::NONE;
@@ -95,5 +103,6 @@ struct SimConfig {
     int num_steps = 0;
     std::uint32_t random_seed = 42;
     MMStrategy mm_strategy = MMStrategy::FIXED_SPREAD;
+    MMEstimator mm_estimator = MMEstimator::SIGNAL;
     ProbProcess prob_process = ProbProcess::CLAMPED_ADDITIVE;
 };

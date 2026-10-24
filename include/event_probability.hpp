@@ -4,6 +4,17 @@
 
 #include "types.hpp"
 
+// Parameters of the latent dynamics, shared with anything that has to model
+// them (the Bayesian market maker's transition kernel).
+namespace latent_dynamics {
+// Martingale volatilities are scaled by p(1-p); chosen so that per-step and
+// shock vol match the additive process (0.01 and 0.05) at p = 0.6 where
+// p(1-p) ~= 0.24.
+inline constexpr double kMartingaleVol = 0.042;
+inline constexpr double kMartingaleShockVol = 0.21;
+inline constexpr double kShockProbability = 0.02;
+}  // namespace latent_dynamics
+
 class EventProbabilityProcess {
 public:
     explicit EventProbabilityProcess(const SimConfig& config);

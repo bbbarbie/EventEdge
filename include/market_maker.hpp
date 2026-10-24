@@ -6,7 +6,11 @@ class MarketMaker {
 public:
     explicit MarketMaker(SimConfig config);
 
+    // Quote around signal + calibration bias (the SIGNAL estimator).
     Quote compute_quote(double public_signal, int timestamp);
+    // Quote around an estimate the caller has already formed (for example a
+    // Bayesian posterior mean that already absorbed the biased signal).
+    Quote compute_quote_at(double estimate, int timestamp);
     void process_fill(const Fill& fill, double true_prob_for_mtm);
 
     int inventory() const;

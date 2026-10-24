@@ -5,6 +5,14 @@
 
 #include "types.hpp"
 
+// Trader population parameters, shared with the Bayesian market maker's
+// order-flow likelihood.
+namespace trader_params {
+inline constexpr double kValueTraderProbability = 0.20;
+inline constexpr double kNoiseTradeProbability = 0.30;
+inline constexpr double kMinEdge = 0.02;  // edge past the quote needed to trade
+}  // namespace trader_params
+
 class TraderAgents {
 public:
     explicit TraderAgents(const SimConfig& config);

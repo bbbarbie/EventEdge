@@ -12,18 +12,22 @@
 //   - fill-at-execution-price wealth invariant
 //   - informed trader may decline to trade
 //   - MM error model: legacy stream, variance, tails, persistence
+//   - Bayesian MM: kernel, signal and flow likelihoods, bias identification
 //
 // Minimal dependency-free harness: each CHECK reports failures with
 // file:line; the process exit code is the failure count (0 = all pass).
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <optional>
 #include <random>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
+#include "bayes_estimator.hpp"
 #include "event_probability.hpp"
 #include "market_maker.hpp"
 #include "mm_signal.hpp"
@@ -535,6 +539,156 @@ void test_mm_error_model_keeps_common_random_numbers() {
     CHECK(any_signal_differs);
 }
 
+// --- Bayesian market maker ---------------------------------------------------
+
+SimConfig bayes_config() {
+    SimConfig config = test_config();
+    config.prob_process = ProbProcess::LOGISTIC_MARTINGALE;
+    config.informed_fraction = 0.3;
+    return config;
+}
+
+void test_bayes_predict_conserves_mass_and_mean() {
+    SimConfig config = bayes_config();
+    BayesianEstimator estimator(config, false);
+    for (int i = 0; i < 5; ++i) {
+        estimator.predict();
+        estimator.observe_signal(0.30);
+    }
+    const double before = estimator.mean();
+    for (int i = 0; i < 50; ++i) {
+        estimator.predict();
+    }
+    CHECK_NEAR(estimator.total_mass(), 1.0, 1e-12);
+    // The latent process is a martingale, so prediction alone must not move
+    // the mean beyond discretization error.
+    CHECK_NEAR(estimator.mean(), before, 0.003);
+}
+
+void test_bayes_filter_averages_signals() {
+    SimConfig config = bayes_config();
+    BayesianEstimator estimator(config, false);
+    for (int i = 0; i < 300; ++i) {
+        estimator.predict();
+        estimator.observe_signal(0.70);
+    }
+    CHECK_NEAR(estimator.mean(), 0.70, 0.01);
+    CHECK_NEAR(estimator.bias_mean(), 0.0, 0.0);   // not learning: bias fixed at 0
+}
+
+void test_bayes_flow_likelihood_is_a_distribution() {
+    SimConfig config = bayes_config();
+    const Quote quote = make_quote(0.48, 0.52);
+    double previous_buy = -1.0, previous_sell = 2.0;
+    for (int i = 1; i < 100; ++i) {
+        const double p = i / 100.0;
+        const double buy = BayesianEstimator::flow_likelihood(config, Side::BUY, quote, p);
+        const double sell = BayesianEstimator::flow_likelihood(config, Side::SELL, quote, p);
+        const double none = BayesianEstimator::flow_likelihood(config, std::nullopt, quote, p);
+        CHECK_NEAR(buy + sell + none, 1.0, 1e-12);
+        CHECK(buy >= previous_buy - 1e-15);     // buys get likelier as p rises
+        CHECK(sell <= previous_sell + 1e-15);   // sells get rarer
+        previous_buy = buy;
+        previous_sell = sell;
+    }
+}
+
+void test_bayes_flow_likelihood_matches_trader_agents() {
+    // The likelihood is only correct if it describes the traders the
+    // simulator actually runs: compare it with TraderAgents by Monte Carlo.
+    SimConfig config = bayes_config();
+    config.random_seed = 99;
+    const Quote quote = make_quote(0.55, 0.59);
+    const double probs[] = {0.50, 0.57, 0.63};
+    for (double p : probs) {
+        TraderAgents agents(config);
+        std::mt19937 rng(2024);
+        std::normal_distribution<double> pub(0.0, config.signal_noise_pub);
+        std::normal_distribution<double> priv(0.0, config.signal_noise_priv);
+        auto clamp = [](double x) { return std::min(0.99, std::max(0.01, x)); };
+        const int draws = 400000;
+        int buys = 0, sells = 0;
+        for (int t = 1; t <= draws; ++t) {
+            const auto order = agents.generate_order(t, clamp(p + pub(rng)),
+                                                     clamp(p + priv(rng)), quote);
+            if (order.has_value()) {
+                (order->side == Side::BUY ? buys : sells) += 1;
+            }
+        }
+        CHECK_NEAR(static_cast<double>(buys) / draws,
+                   BayesianEstimator::flow_likelihood(config, Side::BUY, quote, p), 0.003);
+        CHECK_NEAR(static_cast<double>(sells) / draws,
+                   BayesianEstimator::flow_likelihood(config, Side::SELL, quote, p), 0.003);
+    }
+}
+
+// Runs the simulation loop of main.cpp with a learning MM; returns the
+// final bias belief (mean, sd).
+std::pair<double, double> run_learning_mm(double bias, double informed, std::uint32_t seed) {
+    SimConfig config = bayes_config();
+    config.calibration_bias = bias;
+    config.informed_fraction = informed;
+    config.random_seed = seed;
+    SimConfig prob_config = config;
+    prob_config.random_seed = seed * 3u + 1u;
+    SimConfig trader_config = config;
+    trader_config.random_seed = seed * 3u + 2u;
+    EventProbabilityProcess process(prob_config);
+    TraderAgents agents(trader_config);
+    MarketMaker mm(config);
+    MMSignal mm_signal(config);
+    OrderBook book;
+    BayesianEstimator estimator(config, true);
+    for (int t = 1; t <= 2000; ++t) {
+        process.step();
+        const double signal = mm_signal.observe(process.true_prob(), process.standard_normal());
+        estimator.predict();
+        estimator.observe_signal(signal + bias);
+        const Quote quote = mm.compute_quote_at(estimator.mean(), t);
+        book.update_quotes(quote);
+        const auto order = agents.generate_order(t, process.public_signal(),
+                                                 process.private_signal(), quote);
+        std::optional<Side> side;
+        if (order.has_value()) {
+            const auto fill = book.match_order(*order);
+            if (fill.has_value()) {
+                side = fill->side;
+                mm.process_fill(*fill, process.true_prob());
+            }
+        }
+        estimator.observe_flow(side, quote);
+    }
+    return {estimator.bias_mean(), estimator.bias_sd()};
+}
+
+void test_bayes_learning_mm_identifies_its_bias() {
+    const double biases[] = {0.08, -0.05, 0.0};
+    for (double bias : biases) {
+        const auto [mean, sd] = run_learning_mm(bias, 0.3, 11);
+        CHECK_NEAR(mean, bias, 0.02);
+        CHECK(sd < 0.02);
+    }
+}
+
+void test_bayes_quote_paths_agree_for_signal_estimator() {
+    // compute_quote(signal) must equal compute_quote_at(signal + bias).
+    SimConfig config = test_config();
+    config.calibration_bias = 0.037;
+    MarketMaker a(config);
+    MarketMaker b(config);
+    const Quote qa = a.compute_quote(0.61, 1);
+    const Quote qb = b.compute_quote_at(0.61 + 0.037, 1);
+    CHECK(qa.bid == qb.bid && qa.ask == qb.ask);
+}
+
+void test_bayes_rejects_additive_process() {
+    SimConfig config = test_config();
+    config.prob_process = ProbProcess::CLAMPED_ADDITIVE;
+    bool threw = false;
+    try { BayesianEstimator estimator(config, true); } catch (const std::invalid_argument&) { threw = true; }
+    CHECK(threw);
+}
+
 // --- Trader behavior --------------------------------------------------------
 
 void test_informed_trader_may_decline_to_trade() {
@@ -624,6 +778,13 @@ int main() {
     test_mm_signal_persistence_keeps_stationary_variance();
     test_mm_signal_rejects_bad_parameters();
     test_mm_error_model_keeps_common_random_numbers();
+    test_bayes_predict_conserves_mass_and_mean();
+    test_bayes_filter_averages_signals();
+    test_bayes_flow_likelihood_is_a_distribution();
+    test_bayes_flow_likelihood_matches_trader_agents();
+    test_bayes_learning_mm_identifies_its_bias();
+    test_bayes_quote_paths_agree_for_signal_estimator();
+    test_bayes_rejects_additive_process();
 
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures;

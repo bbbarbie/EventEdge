@@ -5,9 +5,9 @@
 
 namespace {
 
-constexpr double kValueTraderProbability = 0.20;
-constexpr double kNoiseTradeProbability = 0.30;
-constexpr double kMinEdge = 0.02;
+using trader_params::kMinEdge;
+using trader_params::kNoiseTradeProbability;
+using trader_params::kValueTraderProbability;
 
 Order make_market_order(int id, int timestep, TraderType trader_type, Side side) {
     Order order;

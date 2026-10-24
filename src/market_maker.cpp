@@ -20,7 +20,11 @@ MarketMaker::MarketMaker(SimConfig config)
       unrealized_pnl_(config.initial_inventory * config.true_prob_init) {}
 
 Quote MarketMaker::compute_quote(double public_signal, int timestamp) {
-    estimated_prob_ = clamp_probability(public_signal + config_.calibration_bias);
+    return compute_quote_at(public_signal + config_.calibration_bias, timestamp);
+}
+
+Quote MarketMaker::compute_quote_at(double estimate, int timestamp) {
+    estimated_prob_ = clamp_probability(estimate);
 
     Quote quote;
     quote.bid_size = config_.quote_size;

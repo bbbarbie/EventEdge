@@ -2,9 +2,11 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <optional>
 #include <random>
 #include <string>
 
+#include "bayes_estimator.hpp"
 #include "event_probability.hpp"
 #include "market_maker.hpp"
 #include "mm_signal.hpp"
@@ -38,6 +40,7 @@ const char* side_to_string(Side side) {
 //                  [--bias X] [--informed-fraction X] [--spread X]
 //                  [--noise-pub X] [--noise-priv X] [--log-detail 0|1]
 //                  [--noise-mm X] [--noise-mm-df X] [--noise-mm-persistence X]
+//                  [--mm-estimator signal|filter|learn]
 //
 // Writes <prefix>_summary.csv always; <prefix>_steps.csv and
 // <prefix>_fills.csv only when --log-detail is 1 (the default).
@@ -83,6 +86,17 @@ int main(int argc, char** argv) {
                 std::cerr << "Unknown --mm-strategy: " << value << '\n';
                 return 1;
             }
+        } else if (flag == "--mm-estimator") {
+            if (value == "signal") {
+                config.mm_estimator = MMEstimator::SIGNAL;
+            } else if (value == "filter") {
+                config.mm_estimator = MMEstimator::BAYES_FILTER;
+            } else if (value == "learn") {
+                config.mm_estimator = MMEstimator::BAYES_LEARN;
+            } else {
+                std::cerr << "Unknown --mm-estimator: " << value << '\n';
+                return 1;
+            }
         } else if (flag == "--prob-process") {
             if (value == "additive") {
                 config.prob_process = ProbProcess::CLAMPED_ADDITIVE;
@@ -121,6 +135,14 @@ int main(int argc, char** argv) {
     TraderAgents trader_agents(trader_config);
     MarketMaker market_maker(config);
     MMSignal mm_signal_model(config);
+    std::optional<BayesianEstimator> bayes;
+    if (config.mm_estimator != MMEstimator::SIGNAL) {
+        if (config.prob_process != ProbProcess::LOGISTIC_MARTINGALE) {
+            std::cerr << "--mm-estimator filter|learn needs --prob-process martingale\n";
+            return 1;
+        }
+        bayes.emplace(config, config.mm_estimator == MMEstimator::BAYES_LEARN);
+    }
     OrderBook order_book;
     std::mt19937 settlement_rng(config.random_seed * 3u + 3u);
 
@@ -135,6 +157,7 @@ int main(int argc, char** argv) {
 
     std::ofstream steps_out;
     std::ofstream fills_out;
+    std::ofstream beliefs_out;
     if (log_detail) {
         steps_out.open(out_prefix + "_steps.csv");
         fills_out.open(out_prefix + "_fills.csv");
@@ -145,6 +168,15 @@ int main(int argc, char** argv) {
         steps_out << std::setprecision(17);
         fills_out << std::setprecision(17);
         steps_out << "time_step,latent_probability,mm_estimate,bid,ask\n";
+        if (config.mm_estimator != MMEstimator::SIGNAL) {
+            beliefs_out.open(out_prefix + "_beliefs.csv");
+            if (!beliefs_out) {
+                std::cerr << "Failed to open output files with prefix: " << out_prefix << '\n';
+                return 1;
+            }
+            beliefs_out << std::setprecision(17);
+            beliefs_out << "time_step,posterior_mean,bias_mean,bias_sd\n";
+        }
         fills_out << "seed,time_step,trader_type,side,quantity,fill_price,"
                      "mm_inventory_change,bid,ask,latent_probability,mm_estimate,"
                      "mm_inventory_after,mm_cash_after\n";
@@ -165,7 +197,15 @@ int main(int argc, char** argv) {
         // 2. MM observes its own noisy signal and posts a quote
         const double mm_signal =
             mm_signal_model.observe(p_true, prob_process.standard_normal());
-        const Quote quote = market_maker.compute_quote(mm_signal, t);
+        Quote quote;
+        if (bayes) {
+            // The MM sees signal + the bias it does not know it has.
+            bayes->predict();
+            bayes->observe_signal(mm_signal + config.calibration_bias);
+            quote = market_maker.compute_quote_at(bayes->mean(), t);
+        } else {
+            quote = market_maker.compute_quote(mm_signal, t);
+        }
         order_book.update_quotes(quote);
         const double mm_error = market_maker.estimated_prob() - p_true;
         mm_error_sum += mm_error;
@@ -178,9 +218,11 @@ int main(int argc, char** argv) {
             t, trader_public_signal, trader_private_signal, quote);
 
         // 4. match and process fill
+        std::optional<Side> traded_side;
         if (order.has_value()) {
             const auto fill = order_book.match_order(*order);
             if (fill.has_value()) {
+                traded_side = fill->side;
                 market_maker.process_fill(*fill, p_true);
                 ++fill_count;
                 switch (fill->trader_type) {
@@ -205,6 +247,16 @@ int main(int argc, char** argv) {
             }
         }
 
+        // 5. a Bayesian MM also learns from the flow outcome (including "no
+        //    trade"), after the fact: the quote above used only past flow.
+        if (bayes) {
+            bayes->observe_flow(traded_side, quote);
+            if (log_detail) {
+                beliefs_out << t << ',' << bayes->mean() << ','
+                            << bayes->bias_mean() << ',' << bayes->bias_sd() << '\n';
+            }
+        }
+
         if (log_detail) {
             steps_out << t << ',' << p_true << ','
                       << market_maker.estimated_prob() << ','
@@ -212,7 +264,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    // 5. settlement: draw outcome from terminal latent probability
+    // 6. settlement: draw outcome from terminal latent probability
     const double terminal_prob = prob_process.true_prob();
     std::bernoulli_distribution outcome_dist(terminal_prob);
     const int event_outcome = outcome_dist(settlement_rng) ? 1 : 0;
@@ -223,6 +275,9 @@ int main(int argc, char** argv) {
     const char* process_name =
         config.prob_process == ProbProcess::LOGISTIC_MARTINGALE
             ? "martingale" : "additive";
+    const char* estimator_name =
+        config.mm_estimator == MMEstimator::BAYES_LEARN ? "learn"
+        : config.mm_estimator == MMEstimator::BAYES_FILTER ? "filter" : "signal";
     const char* strategy_name =
         config.mm_strategy == MMStrategy::INVENTORY_AWARE ? "inventory" : "fixed";
     summary_out << "seed,num_steps,calibration_bias,informed_fraction,"
@@ -232,7 +287,8 @@ int main(int argc, char** argv) {
                    "informed_fill_count,value_fill_count,noise_fill_count,"
                    "terminal_cash,terminal_inventory,terminal_pnl,"
                    "mm_noise,mm_noise_df,mm_noise_persistence,"
-                   "mm_mean_error,mm_mse\n";
+                   "mm_mean_error,mm_mse,"
+                   "mm_estimator,mm_bias_belief,mm_bias_belief_sd\n";
     summary_out << config.random_seed << ',' << config.num_steps << ','
                 << config.calibration_bias << ',' << config.informed_fraction << ','
                 << config.base_spread << ',' << config.signal_noise_pub << ','
@@ -248,7 +304,10 @@ int main(int argc, char** argv) {
                 << mm_signal_model.sigma() << ',' << config.mm_noise_df << ','
                 << config.mm_noise_persistence << ','
                 << mm_error_sum / config.num_steps << ','
-                << mm_squared_error_sum / config.num_steps << '\n';
+                << mm_squared_error_sum / config.num_steps << ','
+                << estimator_name << ','
+                << (bayes ? bayes->bias_mean() : 0.0) << ','
+                << (bayes ? bayes->bias_sd() : 0.0) << '\n';
 
     std::cout << "seed=" << config.random_seed
               << " steps=" << config.num_steps

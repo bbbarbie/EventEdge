@@ -9,11 +9,8 @@ double clamp_probability(double value) {
     return std::clamp(value, 0.01, 0.99);
 }
 
-// Martingale volatilities are scaled by p(1-p); chosen so that per-step and
-// shock vol match the additive process (0.01 and 0.05) at p = 0.6 where
-// p(1-p) ~= 0.24.
-constexpr double kMartingaleVol = 0.042;
-constexpr double kMartingaleShockVol = 0.21;
+using latent_dynamics::kMartingaleShockVol;
+using latent_dynamics::kMartingaleVol;
 
 // The martingale process lives naturally in (0, 1): step size scales with
 // p(1-p), so overshooting a bound needs a > 20-sigma draw. Only a numerical
@@ -32,7 +29,7 @@ EventProbabilityProcess::EventProbabilityProcess(const SimConfig& config)
       rng_(config.random_seed),
       drift_dist_(0.0, 0.01),
       shock_dist_(0.0, 0.05),
-      shock_event_dist_(0.02),
+      shock_event_dist_(latent_dynamics::kShockProbability),
       unit_normal_(0.0, 1.0) {
     process_type_ = config.prob_process;
 }
