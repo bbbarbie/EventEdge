@@ -11,6 +11,9 @@ public:
     void step();
     double public_signal();
     double private_signal();
+    // One N(0, 1) draw from the latent-process stream, consumed exactly as a
+    // public_signal() call would consume it (the MM's signal shock).
+    double standard_normal();
     double true_prob() const;
     void inject_shock(double magnitude);
     long clip_count() const;  // times the clamp actually bound (monitor per CLAUDE.md)

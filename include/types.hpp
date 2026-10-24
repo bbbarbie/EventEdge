@@ -80,6 +80,13 @@ struct SimConfig {
     double transaction_cost = 0.0;
     double signal_noise_pub = 0.05;
     double signal_noise_priv = 0.02;
+    // Market-maker estimate error (see mm_signal.hpp). mm_noise < 0 means
+    // "same as signal_noise_pub", the setting the MM used to share with value
+    // traders; mm_noise_df = 0 is Gaussian, > 2 is Student-t at the same
+    // variance; mm_noise_persistence is the AR(1) coefficient in [0, 1).
+    double mm_noise = -1.0;
+    double mm_noise_df = 0.0;
+    double mm_noise_persistence = 0.0;
     double informed_fraction = 0.10;
     double inventory_aversion = 0.0;  // quote-center shift per contract of inventory
     double initial_cash = 0.0;

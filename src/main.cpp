@@ -7,6 +7,7 @@
 
 #include "event_probability.hpp"
 #include "market_maker.hpp"
+#include "mm_signal.hpp"
 #include "order_book.hpp"
 #include "trader_agents.hpp"
 #include "types.hpp"
@@ -36,6 +37,7 @@ const char* side_to_string(Side side) {
 // Usage: eventedge [--seed N] [--steps N] [--out-prefix PATH]
 //                  [--bias X] [--informed-fraction X] [--spread X]
 //                  [--noise-pub X] [--noise-priv X] [--log-detail 0|1]
+//                  [--noise-mm X] [--noise-mm-df X] [--noise-mm-persistence X]
 //
 // Writes <prefix>_summary.csv always; <prefix>_steps.csv and
 // <prefix>_fills.csv only when --log-detail is 1 (the default).
@@ -64,6 +66,12 @@ int main(int argc, char** argv) {
             config.signal_noise_pub = std::stod(value);
         } else if (flag == "--noise-priv") {
             config.signal_noise_priv = std::stod(value);
+        } else if (flag == "--noise-mm") {
+            config.mm_noise = std::stod(value);
+        } else if (flag == "--noise-mm-df") {
+            config.mm_noise_df = std::stod(value);
+        } else if (flag == "--noise-mm-persistence") {
+            config.mm_noise_persistence = std::stod(value);
         } else if (flag == "--inventory-aversion") {
             config.inventory_aversion = std::stod(value);
         } else if (flag == "--mm-strategy") {
@@ -95,7 +103,9 @@ int main(int argc, char** argv) {
     if (config.num_steps <= 0 || config.base_spread < 0.0 ||
         config.informed_fraction < 0.0 || config.informed_fraction > 1.0 ||
         config.signal_noise_pub < 0.0 || config.signal_noise_priv < 0.0 ||
-        config.inventory_aversion < 0.0) {
+        config.inventory_aversion < 0.0 ||
+        (config.mm_noise_df != 0.0 && !(config.mm_noise_df > 2.0)) ||
+        config.mm_noise_persistence < 0.0 || config.mm_noise_persistence >= 1.0) {
         std::cerr << "Invalid configuration values.\n";
         return 1;
     }
@@ -110,6 +120,7 @@ int main(int argc, char** argv) {
     EventProbabilityProcess prob_process(prob_config);
     TraderAgents trader_agents(trader_config);
     MarketMaker market_maker(config);
+    MMSignal mm_signal_model(config);
     OrderBook order_book;
     std::mt19937 settlement_rng(config.random_seed * 3u + 3u);
 
@@ -143,16 +154,22 @@ int main(int argc, char** argv) {
     int informed_fill_count = 0;
     int value_fill_count = 0;
     int noise_fill_count = 0;
+    double mm_error_sum = 0.0;
+    double mm_squared_error_sum = 0.0;
 
     for (int t = 1; t <= config.num_steps; ++t) {
         // 1. latent probability evolves
         prob_process.step();
         const double p_true = prob_process.true_prob();
 
-        // 2. MM observes its own public signal and posts a quote
-        const double mm_signal = prob_process.public_signal();
+        // 2. MM observes its own noisy signal and posts a quote
+        const double mm_signal =
+            mm_signal_model.observe(p_true, prob_process.standard_normal());
         const Quote quote = market_maker.compute_quote(mm_signal, t);
         order_book.update_quotes(quote);
+        const double mm_error = market_maker.estimated_prob() - p_true;
+        mm_error_sum += mm_error;
+        mm_squared_error_sum += mm_error * mm_error;
 
         // 3. arriving trader observes its own (independent) signal
         const double trader_public_signal = prob_process.public_signal();
@@ -213,7 +230,9 @@ int main(int argc, char** argv) {
                    "mm_strategy,inventory_aversion,prob_process,"
                    "terminal_probability,event_outcome,fill_count,"
                    "informed_fill_count,value_fill_count,noise_fill_count,"
-                   "terminal_cash,terminal_inventory,terminal_pnl\n";
+                   "terminal_cash,terminal_inventory,terminal_pnl,"
+                   "mm_noise,mm_noise_df,mm_noise_persistence,"
+                   "mm_mean_error,mm_mse\n";
     summary_out << config.random_seed << ',' << config.num_steps << ','
                 << config.calibration_bias << ',' << config.informed_fraction << ','
                 << config.base_spread << ',' << config.signal_noise_pub << ','
@@ -225,7 +244,11 @@ int main(int argc, char** argv) {
                 << informed_fill_count << ',' << value_fill_count << ','
                 << noise_fill_count << ','
                 << market_maker.cash() << ','
-                << market_maker.inventory() << ',' << terminal_pnl << '\n';
+                << market_maker.inventory() << ',' << terminal_pnl << ','
+                << mm_signal_model.sigma() << ',' << config.mm_noise_df << ','
+                << config.mm_noise_persistence << ','
+                << mm_error_sum / config.num_steps << ','
+                << mm_squared_error_sum / config.num_steps << '\n';
 
     std::cout << "seed=" << config.random_seed
               << " steps=" << config.num_steps

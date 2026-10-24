@@ -68,6 +68,13 @@ double EventProbabilityProcess::public_signal() {
     return clamp_probability(p_true_ + signal_dist(rng_));
 }
 
+double EventProbabilityProcess::standard_normal() {
+    // A fresh distribution per call, like public_signal(), so no cached
+    // second polar-method value carries over between calls.
+    std::normal_distribution<double> standard(0.0, 1.0);
+    return standard(rng_);
+}
+
 double EventProbabilityProcess::private_signal() {
     std::normal_distribution<double> signal_dist(0.0, signal_noise_priv_);
     return clamp_probability(p_true_ + signal_dist(rng_));

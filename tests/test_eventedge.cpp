@@ -11,6 +11,7 @@
 //   - seeded runs are reproducible
 //   - fill-at-execution-price wealth invariant
 //   - informed trader may decline to trade
+//   - MM error model: legacy stream, variance, tails, persistence
 //
 // Minimal dependency-free harness: each CHECK reports failures with
 // file:line; the process exit code is the failure count (0 = all pass).
@@ -19,10 +20,13 @@
 #include <cstdint>
 #include <cstdio>
 #include <optional>
+#include <random>
+#include <stdexcept>
 #include <vector>
 
 #include "event_probability.hpp"
 #include "market_maker.hpp"
+#include "mm_signal.hpp"
 #include "order_book.hpp"
 #include "trader_agents.hpp"
 #include "types.hpp"
@@ -370,6 +374,167 @@ void test_martingale_process_has_no_drift() {
     CHECK(std::fabs(mean_terminal - p0) < 0.02);
 }
 
+// --- Market-maker error model ------------------------------------------------
+
+void test_mm_signal_default_matches_legacy_stream() {
+    // Regression guard: with the default error model the MM's signal must be
+    // bit-identical to the old public_signal() draw, and the latent stream
+    // must stay aligned afterwards (trader signals unchanged).
+    SimConfig config = test_config();
+    config.prob_process = ProbProcess::LOGISTIC_MARTINGALE;
+    EventProbabilityProcess legacy(config);
+    EventProbabilityProcess current(config);
+    MMSignal mm_signal(config);
+    for (int t = 0; t < 2000; ++t) {
+        legacy.step();
+        current.step();
+        const double old_signal = legacy.public_signal();
+        const double new_signal = mm_signal.observe(current.true_prob(),
+                                                    current.standard_normal());
+        CHECK(old_signal == new_signal);
+        CHECK(legacy.public_signal() == current.public_signal());
+        CHECK(legacy.private_signal() == current.private_signal());
+    }
+}
+
+void test_mm_signal_noise_is_separate_from_public_noise() {
+    SimConfig config = test_config();
+    config.signal_noise_pub = 0.05;
+    CHECK_NEAR(effective_mm_noise(config), 0.05, 0.0);   // default: shared
+    config.mm_noise = 0.07;
+    CHECK_NEAR(effective_mm_noise(config), 0.07, 0.0);
+    MMSignal mm_signal(config);
+    CHECK_NEAR(mm_signal.observe(0.5, 1.3), 0.5 + 0.07 * 1.3, 1e-15);
+    CHECK_NEAR(mm_signal.last_error(), 0.07 * 1.3, 1e-15);
+    // Signals stay clamped to [0.01, 0.99] like the public signal.
+    CHECK_NEAR(mm_signal.observe(0.98, 5.0), 0.99, 0.0);
+}
+
+void test_mm_signal_persistence_decays_without_shocks() {
+    SimConfig config = test_config();
+    config.mm_noise = 0.10;
+    config.mm_noise_persistence = 0.9;
+    MMSignal mm_signal(config);
+    mm_signal.observe(0.5, 1.0);
+    CHECK_NEAR(mm_signal.last_error(), 0.10, 1e-15);    // starts stationary
+    mm_signal.observe(0.5, 0.0);
+    CHECK_NEAR(mm_signal.last_error(), 0.09, 1e-15);
+    mm_signal.observe(0.5, 0.0);
+    CHECK_NEAR(mm_signal.last_error(), 0.081, 1e-15);
+}
+
+struct ErrorMoments {
+    double variance = 0.0;
+    double mean_abs = 0.0;
+    double tail_share = 0.0;   // share of |e| > 3 sigma
+    double lag1_corr = 0.0;
+};
+
+ErrorMoments sample_mm_errors(const SimConfig& config, int draws) {
+    MMSignal mm_signal(config);
+    std::mt19937 rng(12345);
+    std::normal_distribution<double> standard(0.0, 1.0);
+    const double sigma = effective_mm_noise(config);
+    double sum = 0.0, sum_sq = 0.0, sum_abs = 0.0, sum_lag = 0.0, previous = 0.0;
+    int tail = 0;
+    for (int i = 0; i < draws; ++i) {
+        mm_signal.observe(0.5, standard(rng));
+        const double e = mm_signal.last_error();
+        sum += e;
+        sum_sq += e * e;
+        sum_abs += std::fabs(e);
+        if (std::fabs(e) > 3.0 * sigma) {
+            ++tail;
+        }
+        if (i > 0) {
+            sum_lag += e * previous;
+        }
+        previous = e;
+    }
+    ErrorMoments moments;
+    const double mean = sum / draws;
+    moments.variance = sum_sq / draws - mean * mean;
+    moments.mean_abs = sum_abs / draws / sigma;
+    moments.tail_share = static_cast<double>(tail) / draws;
+    moments.lag1_corr = (sum_lag / (draws - 1)) / (sum_sq / draws);
+    return moments;
+}
+
+void test_mm_signal_student_t_keeps_variance_fattens_tails() {
+    SimConfig config = test_config();
+    config.mm_noise = 0.05;
+    const ErrorMoments gaussian = sample_mm_errors(config, 400000);
+    config.mm_noise_df = 5.0;
+    const ErrorMoments t5 = sample_mm_errors(config, 400000);
+    config.mm_noise_df = 3.0;
+    const ErrorMoments t3 = sample_mm_errors(config, 400000);
+
+    CHECK(std::fabs(gaussian.variance / 0.0025 - 1.0) < 0.02);
+    CHECK(std::fabs(t5.variance / 0.0025 - 1.0) < 0.03);   // finite 4th moment
+    // Gaussian: P(|Z| > 3) = 0.27%; unit-variance t5: ~1.2%.
+    CHECK(std::fabs(gaussian.tail_share - 0.0027) < 0.0006);
+    CHECK(t5.tail_share > 0.008);
+    // Same variance, more mass near zero: E|e|/sigma is 0.80 for a Gaussian
+    // and 0.64 for a unit-variance t3.
+    CHECK(std::fabs(gaussian.mean_abs - 0.798) < 0.01);
+    CHECK(std::fabs(t3.mean_abs - 0.637) < 0.02);
+}
+
+void test_mm_signal_persistence_keeps_stationary_variance() {
+    SimConfig config = test_config();
+    config.mm_noise = 0.05;
+    config.mm_noise_persistence = 0.95;
+    const ErrorMoments ar1 = sample_mm_errors(config, 400000);
+    CHECK(std::fabs(ar1.variance / 0.0025 - 1.0) < 0.05);
+    CHECK(std::fabs(ar1.lag1_corr - 0.95) < 0.01);
+}
+
+void test_mm_signal_rejects_bad_parameters() {
+    const double bad_df[] = {1.0, 2.0, -3.0};
+    for (double df : bad_df) {
+        SimConfig config = test_config();
+        config.mm_noise_df = df;
+        bool threw = false;
+        try { MMSignal mm_signal(config); } catch (const std::invalid_argument&) { threw = true; }
+        CHECK(threw);
+    }
+    const double bad_rho[] = {-0.1, 1.0, 1.5};
+    for (double rho : bad_rho) {
+        SimConfig config = test_config();
+        config.mm_noise_persistence = rho;
+        bool threw = false;
+        try { MMSignal mm_signal(config); } catch (const std::invalid_argument&) { threw = true; }
+        CHECK(threw);
+    }
+}
+
+void test_mm_error_model_keeps_common_random_numbers() {
+    // Changing the MM's error model must not move the latent path or the
+    // traders' signals, so error models are compared on identical markets.
+    SimConfig plain = test_config();
+    plain.prob_process = ProbProcess::LOGISTIC_MARTINGALE;
+    SimConfig fancy = plain;
+    fancy.mm_noise = 0.12;
+    fancy.mm_noise_df = 3.0;
+    fancy.mm_noise_persistence = 0.9;
+    EventProbabilityProcess process_a(plain);
+    EventProbabilityProcess process_b(fancy);
+    MMSignal mm_a(plain);
+    MMSignal mm_b(fancy);
+    bool any_signal_differs = false;
+    for (int t = 0; t < 1000; ++t) {
+        process_a.step();
+        process_b.step();
+        CHECK(process_a.true_prob() == process_b.true_prob());
+        const double sa = mm_a.observe(process_a.true_prob(), process_a.standard_normal());
+        const double sb = mm_b.observe(process_b.true_prob(), process_b.standard_normal());
+        any_signal_differs = any_signal_differs || sa != sb;
+        CHECK(process_a.public_signal() == process_b.public_signal());
+        CHECK(process_a.private_signal() == process_b.private_signal());
+    }
+    CHECK(any_signal_differs);
+}
+
 // --- Trader behavior --------------------------------------------------------
 
 void test_informed_trader_may_decline_to_trade() {
@@ -452,6 +617,13 @@ int main() {
     test_informed_trader_may_decline_to_trade();
     test_informed_trader_direction();
     test_seeded_runs_are_reproducible();
+    test_mm_signal_default_matches_legacy_stream();
+    test_mm_signal_noise_is_separate_from_public_noise();
+    test_mm_signal_persistence_decays_without_shocks();
+    test_mm_signal_student_t_keeps_variance_fattens_tails();
+    test_mm_signal_persistence_keeps_stationary_variance();
+    test_mm_signal_rejects_bad_parameters();
+    test_mm_error_model_keeps_common_random_numbers();
 
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures;

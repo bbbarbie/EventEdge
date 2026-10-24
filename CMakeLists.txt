@@ -9,6 +9,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 add_library(eventedge_core STATIC
     src/event_probability.cpp
     src/market_maker.cpp
+    src/mm_signal.cpp
     src/order_book.cpp
     src/trader_agents.cpp
 )
