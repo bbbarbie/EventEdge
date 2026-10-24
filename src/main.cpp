@@ -42,7 +42,8 @@ const char* side_to_string(Side side) {
 //                  [--noise-pub X] [--noise-priv X] [--log-detail 0|1]
 //                  [--noise-mm X] [--noise-mm-df X] [--noise-mm-persistence X]
 //                  [--mm-estimator signal|filter|learn]
-//                  [--noise-elasticity X]
+//                  [--noise-elasticity X] [--initial-prob X]
+//                  [--mm-logit-shift X] [--mm-logit-slope X]
 //                  [--rival-bias X] [--rival-noise X] [--rival-spread X]
 //
 // Writes <prefix>_summary.csv always; <prefix>_steps.csv and
@@ -89,6 +90,12 @@ int main(int argc, char** argv) {
                 std::cerr << "Unknown --mm-strategy: " << value << '\n';
                 return 1;
             }
+        } else if (flag == "--initial-prob") {
+            config.true_prob_init = std::stod(value);
+        } else if (flag == "--mm-logit-shift") {
+            config.mm_logit_shift = std::stod(value);
+        } else if (flag == "--mm-logit-slope") {
+            config.mm_logit_slope = std::stod(value);
         } else if (flag == "--noise-elasticity") {
             config.noise_elasticity = std::stod(value);
         } else if (flag == "--rival-bias") {
@@ -134,7 +141,9 @@ int main(int argc, char** argv) {
         config.inventory_aversion < 0.0 ||
         (config.mm_noise_df != 0.0 && !(config.mm_noise_df > 2.0)) ||
         config.mm_noise_persistence < 0.0 || config.mm_noise_persistence >= 1.0 ||
-        config.noise_elasticity < 0.0 || config.rival_spread < 0.0) {
+        config.noise_elasticity < 0.0 || config.rival_spread < 0.0 ||
+        !(config.mm_logit_slope > 0.0) ||
+        !(config.true_prob_init > 0.0 && config.true_prob_init < 1.0)) {
         std::cerr << "Invalid configuration values.\n";
         return 1;
     }
@@ -349,7 +358,8 @@ int main(int argc, char** argv) {
                    "mm_noise,mm_noise_df,mm_noise_persistence,"
                    "mm_mean_error,mm_mse,"
                    "mm_estimator,mm_bias_belief,mm_bias_belief_sd,"
-                   "noise_elasticity,has_rival,rival_bias,rival_noise,rival_spread\n";
+                   "noise_elasticity,has_rival,rival_bias,rival_noise,rival_spread,"
+                   "initial_prob,mm_logit_shift,mm_logit_slope\n";
     summary_out << config.random_seed << ',' << config.num_steps << ','
                 << config.calibration_bias << ',' << config.informed_fraction << ','
                 << config.base_spread << ',' << config.signal_noise_pub << ','
@@ -372,7 +382,8 @@ int main(int argc, char** argv) {
                 << config.noise_elasticity << ',' << (config.has_rival ? 1 : 0) << ','
                 << config.rival_bias << ','
                 << (rival_signal ? rival_signal->sigma() : 0.0) << ','
-                << config.rival_spread << '\n';
+                << config.rival_spread << ',' << config.true_prob_init << ','
+                << config.mm_logit_shift << ',' << config.mm_logit_slope << '\n';
 
     // One row per market maker (the MM under study is mm_id 0).
     std::ofstream mms_out(out_prefix + "_mms.csv");

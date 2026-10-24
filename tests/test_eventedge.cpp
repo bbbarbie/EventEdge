@@ -415,6 +415,31 @@ void test_mm_signal_noise_is_separate_from_public_noise() {
     CHECK_NEAR(mm_signal.observe(0.98, 5.0), 0.99, 0.0);
 }
 
+void test_log_odds_distortion() {
+    // Identity parameters must be exact, not a logit/sigmoid round trip.
+    const double probs[] = {0.0137, 0.3, 0.6, 0.987};
+    for (double p : probs) {
+        CHECK(log_odds_distort(p, 0.0, 1.0) == p);
+    }
+    // logit(g(p)) = shift + slope * logit(p).
+    const double g = log_odds_distort(0.8, 0.2, 0.7);
+    CHECK_NEAR(std::log(g / (1.0 - g)), 0.2 + 0.7 * std::log(4.0), 1e-12);
+    // slope < 1 pulls toward 50% from both sides; 50% is a fixed point.
+    CHECK(log_odds_distort(0.9, 0.0, 0.7) < 0.9);
+    CHECK(log_odds_distort(0.1, 0.0, 0.7) > 0.1);
+    CHECK_NEAR(log_odds_distort(0.5, 0.0, 0.7), 0.5, 1e-15);
+
+    SimConfig config = test_config();
+    config.mm_noise = 0.05;
+    config.mm_logit_slope = 1.3;
+    MMSignal mm_signal(config);
+    CHECK_NEAR(mm_signal.observe(0.8, 0.4), log_odds_distort(0.8, 0.0, 1.3) + 0.02, 1e-15);
+    config.mm_logit_slope = 0.0;
+    bool threw = false;
+    try { MMSignal bad(config); } catch (const std::invalid_argument&) { threw = true; }
+    CHECK(threw);
+}
+
 void test_mm_signal_persistence_decays_without_shocks() {
     SimConfig config = test_config();
     config.mm_noise = 0.10;
@@ -876,6 +901,7 @@ int main() {
     test_seeded_runs_are_reproducible();
     test_mm_signal_default_matches_legacy_stream();
     test_mm_signal_noise_is_separate_from_public_noise();
+    test_log_odds_distortion();
     test_mm_signal_persistence_decays_without_shocks();
     test_mm_signal_student_t_keeps_variance_fattens_tails();
     test_mm_signal_persistence_keeps_stationary_variance();

@@ -96,6 +96,13 @@ struct SimConfig {
     double mm_noise = -1.0;
     double mm_noise_df = 0.0;
     double mm_noise_persistence = 0.0;
+    // Log-odds miscalibration of what the MM's signal is centred on, kept
+    // separate from the additive calibration_bias:
+    //     logit(centre) = mm_logit_shift + mm_logit_slope * logit(p_true)
+    // slope < 1 pulls estimates toward 50% (underconfident), slope > 1 pushes
+    // them toward 0 and 1 (overconfident). The defaults are the identity.
+    double mm_logit_shift = 0.0;
+    double mm_logit_slope = 1.0;
     double informed_fraction = 0.10;
     double inventory_aversion = 0.0;  // quote-center shift per contract of inventory
     double initial_cash = 0.0;
