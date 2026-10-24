@@ -66,6 +66,18 @@ The decomposition shows a biased MM bleeds through mispriced quotes *and* throug
 
 The skew is insurance: it costs ~2 P&L at zero bias (quoting off-estimate gives up edge) but recovers 75–85% of the losses at ±0.10 bias, while cutting inventory carried into settlement by up to 40× and collapsing P&L variance. Intuitively, one-sided flow *is* information — accumulating longs means your quotes are too high — so the skew acts as a crude Bayesian update from order flow, in the spirit of Avellaneda–Stoikov.
 
+### 6. What calibration error costs, and the calibration budget
+
+Rerunning the bias sweep under the martingale process, with expected P&L measured by the
+decomposition's edge terms (spread capture + adverse selection) instead of noisy terminal
+P&L, across 4 spreads × 6 informed shares × 13 biases × 60 seeds. The cost of bias is
+flat near zero and then linear, about 0.6¢ per contract for each further cent of bias.
+The **calibration budget**, the largest |bias| at which expected P&L stays non-negative,
+is 4.2¢ at a 4¢ spread with no informed flow and zero once informed flow reaches 20%.
+Full write-up: [docs/calibration_cost.md](docs/calibration_cost.md).
+
+![Calibration budget](results/calibration_budget.png)
+
 ## Model
 
 **Latent probability.** A hidden true probability `p_true` evolves by one of two processes. Default (`--prob-process additive`): a Gaussian random walk (σ=0.01 per step) with occasional jumps (2% chance of a σ=0.05 shock), clamped to [0.01, 0.99] — simple, but the clamp induces drift near the bounds. Alternative (`--prob-process martingale`): `Δp = σ·p(1−p)·Z` with vol matched to the additive process at p=0.6 — a true martingale that stays in (0, 1) naturally (the safety clamp at 1e-6 binds only on rare boundary-hugging steps, where its P&L effect is ~1e-6). Clip counts are tracked in both cases. At the end of a run the event outcome is drawn `Y ~ Bernoulli(p_true(T))` and all open inventory settles at Y.
@@ -101,6 +113,7 @@ python3 python/run_experiments.py           # bias × informed-fraction sweep
 python3 python/pnl_decomposition.py         # exact P&L decomposition
 python3 python/inventory_aware_experiment.py # fixed vs inventory-aware
 python3 python/settlement_drift_check.py    # martingale process validation
+python3 python/calibration_cost.py          # cost of bias and calibration budget
 ```
 
 Every run is fully determined by `(seed, config)`; per-component RNG streams are derived from the base seed. Sweeps run 30 seeds per parameter point and report means with 95% CIs.
@@ -121,4 +134,4 @@ The matching model is a single MM quoting one price level with unit-size market 
 
 ## Extensions
 
-Adverse-selection loss vs signal-quality gap; adaptive spreads (`ADAPTIVE_SPREAD` is stubbed); rerunning the headline sweeps under the martingale process; multiple competing MMs; limit orders and queue position; calibration-score vs profitability frontier across quoting policies.
+Adverse-selection loss vs signal-quality gap; adaptive spreads (`ADAPTIVE_SPREAD` is stubbed); bias vs noise at equal Brier score (needs a separate MM noise parameter); multiple competing MMs; limit orders and queue position; calibration-score vs profitability frontier across quoting policies.
