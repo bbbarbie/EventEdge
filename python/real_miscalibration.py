@@ -88,15 +88,46 @@ def run_one(args: tuple) -> dict:
             "fill_count": int(summary["fill_count"]), "mm_mse": float(summary["mm_mse"])}
 
 
+# (venue, horizon, category in fit.json, short tag for charts)
+SELECTED_FITS = [
+    ("kalshi", "24h", "all", "K24"),
+    ("polymarket", "24h", "all", "P24"),
+    ("polymarket", "24h", "all, scheduled close", "P24s"),
+    ("kalshi", "1h", "all", "K1"),
+    ("kalshi", "1h", "sports", "K1sport"),
+    ("kalshi", "24h", "science", "K24sci"),
+]
+
+
 def load_fits(path: Path) -> list[dict]:
-    """Real-market shapes as {label, alpha, beta, beta_lo, beta_hi}."""
+    """Selected real-market shapes as {label, alpha, beta, beta_lo, beta_hi}."""
     if not path.exists():
         print(f"No fit file at {path}; running the slope sweep only.")
         return []
-    return [row for row in json.loads(path.read_text())]
+    fits = json.loads(path.read_text())["fits"]
+    chosen = []
+    for venue, horizon, category, tag in SELECTED_FITS:
+        match = [f for f in fits if f["venue"] == venue and f["horizon"] == horizon
+                 and f["category"].startswith(category)
+                 and (category.endswith("scheduled close")
+                      or "scheduled" not in f["category"])]
+        if len(match) != 1:
+            raise LookupError(f"expected one fit for {venue} {horizon} {category}, "
+                              f"found {len(match)}")
+        fit = match[0]
+        chosen.append({"label": f"{tag}: {venue} {horizon} {category}",
+                       "alpha": fit["alpha"], "beta": fit["beta"],
+                       "beta_lo": fit["beta_ci"][0], "beta_hi": fit["beta_ci"][1],
+                       "n_markets": fit["n_markets"], "n_events": fit["n_events"]})
+    return chosen
 
 
 def shapes_from_fits(fits: list[dict]) -> list[tuple[str, float, float]]:
+    """(label, logit shift, logit slope) for each fit and the ends of its beta CI.
+
+    The interval runs use the point alpha with each end of beta's interval: a
+    simple bracket, since alpha and beta are estimated jointly.
+    """
     shapes = []
     for fit in fits:
         alpha = fit["alpha"]
@@ -155,10 +186,12 @@ def plot(cost: pd.DataFrame, fit_cost: pd.DataFrame, out_path: Path) -> None:
                 ax.axvline(row["logit_slope"], color=cc.INK_SECONDARY, linewidth=1,
                            linestyle=":")
             for slope in sorted(set(points["logit_slope"].round(3))):
-                names = ", ".join(sorted(set(points[np.isclose(points["logit_slope"], slope)]
-                                             ["label"].str.split(" ").str[0])))
-                ax.text(slope, ax.get_ylim()[1], f" {names}", rotation=90, va="top",
-                        fontsize=7, color=cc.INK_SECONDARY)
+                near = np.isclose(points["logit_slope"], slope, rtol=0.0, atol=1e-3)
+                names = ", ".join(sorted(set(points[near]["label"].str.split(":").str[0])))
+                # x in data units, y in axes units, so autoscaling cannot hide it.
+                ax.text(slope, 0.98, f" {names}", rotation=90, va="top", ha="left",
+                        fontsize=7, color=cc.INK_SECONDARY,
+                        transform=ax.get_xaxis_transform())
         ax.axhline(0.0, color=cc.INK_SECONDARY, linewidth=1)
         ax.axvline(1.0, color=cc.INK_SECONDARY, linewidth=1)
         ax.set_title(f"{100 * spread:.0f}¢ spread, {informed:.0%} informed",
@@ -200,9 +233,12 @@ def main() -> int:
     g = runs.groupby(["label", "spread", "informed_fraction", "initial_prob"])["settlement"]
     z = (g.mean() / (g.std() / np.sqrt(NUM_SEEDS))).abs()
     # Cells share the same seeds (and so the same outcomes), so their z-scores
-    # are correlated; a fresh-seed rerun is the check when one looks large.
+    # are correlated. At a 10% starting probability the settlement term is also
+    # heavily right-skewed (rare large wins), so a 40-seed t-statistic can be
+    # far from normal: the worst cell here (|z| = 5.6) gave z = 0.32 on 6,000
+    # fresh seeds. The edge estimate excludes this term and is unaffected.
     print(f"Settlement mean-zero check: max |z| = {z.max():.2f} over {len(z)} cells "
-          "(cells share seeds, so these z-scores move together)")
+          "(shared seeds and skew at low probabilities; see comment)")
 
     rng = np.random.default_rng(cc.BOOTSTRAP_SEED)
     draws = rng.integers(0, NUM_SEEDS, size=(cc.NUM_BOOTSTRAP, NUM_SEEDS))

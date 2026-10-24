@@ -78,15 +78,30 @@ Full write-up: [docs/calibration_cost.md](docs/calibration_cost.md).
 
 ![Calibration budget](results/calibration_budget.png)
 
+### 7. Four follow-ups: error shape, learning, competition, real markets
+
+[docs/beyond_brier.md](docs/beyond_brier.md) closes the first note's four gaps, each on paired seeds:
+
+- **Same Brier, different cost.** At equal mean squared error, a fat-tailed error costs 15–29% less than a constant bias. Cost tracks absolute rather than squared error. Persistent errors cost the same on average but are about 5× riskier.
+- **A learning MM.** A Bayesian filter over signals and order flow cuts the MM's error from 4.75¢ to 1.9¢. A learner that treats its own bias as unknown stays profitable at every bias up to ±15¢. Informed flow is what it learns from.
+- **Competition.** A calibrated rival removes the calibration budget entirely: you get filled when you are wrong. With price-sensitive noise traders, widening the spread buys much less budget.
+- **Real markets.** On 25,500 resolved Kalshi and Polymarket markets, prices 24 h before close show no favorite-longshot bias (Kalshi β = 0.99 [0.94, 1.04]). An MM inheriting the measured shape pays at most about 0.5¢ per contract.
+
+![Learning buys back the budget](results/bayes_learning_budget.png)
+
 ## Model
 
 **Latent probability.** A hidden true probability `p_true` evolves by one of two processes. Default (`--prob-process additive`): a Gaussian random walk (σ=0.01 per step) with occasional jumps (2% chance of a σ=0.05 shock), clamped to [0.01, 0.99] — simple, but the clamp induces drift near the bounds. Alternative (`--prob-process martingale`): `Δp = σ·p(1−p)·Z` with vol matched to the additive process at p=0.6 — a true martingale that stays in (0, 1) naturally (the safety clamp at 1e-6 binds only on rare boundary-hugging steps, where its P&L effect is ~1e-6). Clip counts are tracked in both cases. At the end of a run the event outcome is drawn `Y ~ Bernoulli(p_true(T))` and all open inventory settles at Y.
 
-**Signals.** The MM observes a public signal `p_true + N(0, σ_pub)` (default σ_pub=0.05). Informed traders observe a private signal with σ_priv=0.02. Calibration bias is added to the MM's estimate: `mm_estimate = clamp(public_signal + bias)`.
+**Signals.** The MM observes `p_true + e_t` (default: fresh `N(0, 0.05)` noise). Its error model is separate from the value traders' public-signal noise (`include/mm_signal.hpp`): `--noise-mm` sets the level, `--noise-mm-df` gives Student-t tails at the same variance, `--noise-mm-persistence` makes the error AR(1), and `--mm-logit-shift/--mm-logit-slope` distort what the signal is centred on in log-odds. Informed traders observe a private signal with σ_priv=0.02. Calibration bias is added to the MM's estimate: `mm_estimate = clamp(signal + bias)`. With every option at its default, the output is byte-identical to the original model.
 
 **Traders.** Each step one trader may arrive: informed (probability = `informed_fraction`), value (0.20 — trades on its own public-signal draw), else noise. Informed and value traders trade only with edge beyond a 0.02 threshold past the quote, and may decline to trade; noise traders flip a fair coin and trade 30% of the time.
 
-**Market maker.** Quotes `bid/ask = center ∓ base_spread/2` (default spread 0.04), where `center` is the estimate (FIXED_SPREAD) or the inventory-skewed estimate (INVENTORY_AWARE). Market orders fill at the quote.
+**Traders, optional.** `--noise-elasticity k` makes noise traders trade with probability `0.30·exp(−k·(spread − 4¢))`, so a wider spread costs volume.
+
+**Market maker.** Quotes `bid/ask = center ∓ base_spread/2` (default spread 0.04), where `center` is the estimate (FIXED_SPREAD) or the inventory-skewed estimate (INVENTORY_AWARE). Market orders fill at the quote. `--mm-estimator filter|learn` replaces the latest-signal estimate with a grid Bayesian posterior that reads every signal and every order-flow outcome (`include/bayes_estimator.hpp`). `learn` also treats the MM's own bias as unknown.
+
+**Competition, optional.** `--rival-bias/--rival-noise/--rival-spread` add a second market maker. Orders go to the best price and ties are split at random. Fills carry `mm_id`, and `<prefix>_mms.csv` gives P&L per market maker. The rival, the tie-break and the Student-t tails each draw from their own random stream. Changing them never moves the latent path or the traders' signals, so variants are compared on identical markets.
 
 ## Conventions (do not break these)
 
@@ -97,7 +112,7 @@ Sides are from the **trader's** perspective: trader BUY fills at the ask and *de
 ```bash
 mkdir -p build && cd build
 cmake .. && cmake --build .
-ctest --output-on-failure          # 19 test functions, ~21k assertions
+ctest --output-on-failure          # 39 test functions, ~30k assertions
 ./eventedge --seed 42 --steps 2000 --bias 0.05 --informed-fraction 0.3 \
             --mm-strategy inventory --inventory-aversion 0.002 \
             --out-prefix ../data/demo
@@ -114,6 +129,10 @@ python3 python/pnl_decomposition.py         # exact P&L decomposition
 python3 python/inventory_aware_experiment.py # fixed vs inventory-aware
 python3 python/settlement_drift_check.py    # martingale process validation
 python3 python/calibration_cost.py          # cost of bias and calibration budget
+python3 python/error_shape.py               # bias vs noise vs fat tails at equal Brier
+python3 python/bayes_learning.py            # Bayesian MM learning from order flow
+python3 python/competition.py               # elastic noise traders; a rival MM
+python3 python/real_miscalibration.py       # real-market miscalibration shapes
 ```
 
 Every run is fully determined by `(seed, config)`; per-component RNG streams are derived from the base seed. Sweeps run 30 seeds per parameter point and report means with 95% CIs.
@@ -130,8 +149,8 @@ results/          charts and aggregated CSVs (generated)
 
 ## Limitations
 
-The matching model is a single MM quoting one price level with unit-size market orders — no order book depth, queues, latency, or competing liquidity providers. The default clamped additive walk is not a martingale near its bounds; the headline sweeps use it for continuity, and the martingale process (result 5) quantifies exactly how much of the settlement term the artifact explains. Markout confidence intervals treat fills as independent, but all fills within a seed share one settlement draw and one latent path, so settlement-horizon CIs are somewhat optimistic — the same shared-path correlation is why the drift check needs 100 seeds. The informed trader's edge threshold and the value/noise arrival rates are fixed constants rather than swept parameters.
+The matching model is one price level per market maker with unit-size market orders — no order book depth, queues or latency, and at most one rival. The default clamped additive walk is not a martingale near its bounds; the headline sweeps use it for continuity, and the martingale process (result 5) quantifies exactly how much of the settlement term the artifact explains. Markout confidence intervals treat fills as independent, but all fills within a seed share one settlement draw and one latent path, so settlement-horizon CIs are somewhat optimistic — the same shared-path correlation is why the drift check needs 100 seeds. The informed trader's edge threshold and the value/noise arrival rates are fixed constants rather than swept parameters.
 
 ## Extensions
 
-Adverse-selection loss vs signal-quality gap; adaptive spreads (`ADAPTIVE_SPREAD` is stubbed); bias vs noise at equal Brier score (needs a separate MM noise parameter); multiple competing MMs; limit orders and queue position; calibration-score vs profitability frontier across quoting policies.
+Adverse-selection loss vs signal-quality gap; adaptive spreads (`ADAPTIVE_SPREAD` is stubbed); a learning rival; quotes set at E[p | trade] (full Glosten–Milgrom) instead of mean ± half-spread; limit orders and queue position; calibration-score vs profitability frontier across quoting policies.

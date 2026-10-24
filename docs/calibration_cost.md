@@ -170,8 +170,14 @@ Result 2 suggests the market charges for large errors, not for squared error.
 The clean test holds Brier score fixed and changes the shape of the error: a
 constant bias versus noise of the same mean squared error, versus fat-tailed
 noise. To run it, the market maker's own noise needs a separate parameter from
-the value traders' noise, which today share one setting. That is the next
-change to the simulator.
+the value traders' noise, which used to share one setting.
+
+**Update:** this experiment and three more are in
+[Same Brier score, different P&L](beyond_brier.md). The short answer is no:
+at equal Brier score, a fat-tailed error costs 15–29% less than a constant
+bias. That note also adds a learning market maker, a competitor, elastic
+noise traders, and the measured calibration of real Kalshi and Polymarket
+prices.
 
 ## Measuring my own calibration
 
