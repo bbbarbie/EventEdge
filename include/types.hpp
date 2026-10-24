@@ -61,6 +61,7 @@ struct Fill {
     int mm_inventory_change = 0;
     TraderType trader_type = TraderType::NONE;
     double timestamp = 0.0;
+    int mm_id = 0;  // which market maker filled it (0 = the one under study)
 };
 
 struct Quote {
@@ -104,5 +105,17 @@ struct SimConfig {
     std::uint32_t random_seed = 42;
     MMStrategy mm_strategy = MMStrategy::FIXED_SPREAD;
     MMEstimator mm_estimator = MMEstimator::SIGNAL;
+    // Noise traders trade with probability 0.30 * exp(-k * (spread - 0.04)),
+    // capped at 1, where spread is the best ask minus the best bid they see.
+    // k = 0 is the original price-insensitive noise trader.
+    double noise_elasticity = 0.0;
+    // An optional rival market maker quoting the same contract. It uses the
+    // SIGNAL estimator and fixed spread, with its own bias, noise (< 0: same
+    // as the main MM) and spread, and its own signal shocks. Orders go to the
+    // best price; ties are split at random.
+    bool has_rival = false;
+    double rival_bias = 0.0;
+    double rival_noise = -1.0;
+    double rival_spread = 0.04;
     ProbProcess prob_process = ProbProcess::CLAMPED_ADDITIVE;
 };

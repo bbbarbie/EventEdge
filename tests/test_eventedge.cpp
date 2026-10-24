@@ -13,6 +13,7 @@
 //   - informed trader may decline to trade
 //   - MM error model: legacy stream, variance, tails, persistence
 //   - Bayesian MM: kernel, signal and flow likelihoods, bias identification
+//   - elastic noise traders; best-price routing, ties and two-MM accounting
 //
 // Minimal dependency-free harness: each CHECK reports failures with
 // file:line; the process exit code is the failure count (0 = all pass).
@@ -689,6 +690,108 @@ void test_bayes_rejects_additive_process() {
     CHECK(threw);
 }
 
+// --- Elastic noise traders and competing market makers ----------------------
+
+void test_noise_trade_probability_elasticity() {
+    SimConfig config = test_config();
+    const double spreads[] = {-0.02, 0.0, 0.04, 0.08, 0.20};
+    for (double spread : spreads) {   // k = 0: exactly the original 0.30
+        CHECK(noise_trade_probability(config, make_quote(0.5, 0.5 + spread)) == 0.30);
+    }
+    config.noise_elasticity = 20.0;
+    CHECK_NEAR(noise_trade_probability(config, make_quote(0.48, 0.52)), 0.30, 1e-15);
+    CHECK_NEAR(noise_trade_probability(config, make_quote(0.46, 0.54)),
+               0.30 * std::exp(-0.8), 1e-15);
+    CHECK(noise_trade_probability(config, make_quote(0.40, 0.60)) <
+          noise_trade_probability(config, make_quote(0.45, 0.55)));
+    config.noise_elasticity = 500.0;   // a crossed or very tight market caps at 1
+    CHECK_NEAR(noise_trade_probability(config, make_quote(0.50, 0.49)), 1.0, 0.0);
+}
+
+void test_flow_likelihood_matches_elastic_traders() {
+    SimConfig config = bayes_config();
+    config.noise_elasticity = 20.0;
+    config.random_seed = 5;
+    const Quote quote = make_quote(0.52, 0.60);   // 8c wide: noise volume falls
+    const double p = 0.58;
+    TraderAgents agents(config);
+    std::mt19937 rng(77);
+    std::normal_distribution<double> pub(0.0, config.signal_noise_pub);
+    std::normal_distribution<double> priv(0.0, config.signal_noise_priv);
+    auto clamp = [](double x) { return std::min(0.99, std::max(0.01, x)); };
+    const int draws = 400000;
+    int buys = 0, sells = 0;
+    for (int t = 1; t <= draws; ++t) {
+        const auto order = agents.generate_order(t, clamp(p + pub(rng)), clamp(p + priv(rng)), quote);
+        if (order.has_value()) {
+            (order->side == Side::BUY ? buys : sells) += 1;
+        }
+    }
+    CHECK_NEAR(static_cast<double>(buys) / draws,
+               BayesianEstimator::flow_likelihood(config, Side::BUY, quote, p), 0.003);
+    CHECK_NEAR(static_cast<double>(sells) / draws,
+               BayesianEstimator::flow_likelihood(config, Side::SELL, quote, p), 0.003);
+}
+
+void test_best_quote_and_routing() {
+    const std::vector<Quote> quotes{make_quote(0.50, 0.56), make_quote(0.52, 0.55)};
+    const Quote inside = best_quote(quotes);
+    CHECK_NEAR(inside.bid, 0.52, 0.0);
+    CHECK_NEAR(inside.ask, 0.55, 0.0);
+
+    std::mt19937 tie_rng(1);
+    const std::mt19937 untouched = tie_rng;
+    const auto buy = match_best(market_order(TraderType::NOISE, Side::BUY), quotes, tie_rng);
+    CHECK(buy.has_value() && buy->mm_id == 1);        // lowest ask
+    CHECK_NEAR(buy->price, 0.55, 0.0);
+    CHECK(buy->mm_inventory_change == -1);
+    const auto sell = match_best(market_order(TraderType::NOISE, Side::SELL), quotes, tie_rng);
+    CHECK(sell.has_value() && sell->mm_id == 1);      // highest bid
+    CHECK_NEAR(sell->price, 0.52, 0.0);
+    CHECK(sell->mm_inventory_change == 1);
+    CHECK(tie_rng == untouched);                      // no tie, no draw
+
+    const std::vector<Quote> worse_bid{make_quote(0.53, 0.56), make_quote(0.52, 0.55)};
+    const auto sell2 = match_best(market_order(TraderType::NOISE, Side::SELL), worse_bid, tie_rng);
+    CHECK(sell2.has_value() && sell2->mm_id == 0);
+}
+
+void test_routing_splits_ties_evenly() {
+    const std::vector<Quote> quotes{make_quote(0.50, 0.54), make_quote(0.50, 0.54)};
+    std::mt19937 tie_rng(3);
+    int to_rival = 0;
+    const int orders = 20000;
+    for (int i = 0; i < orders; ++i) {
+        const auto fill = match_best(market_order(TraderType::NOISE, Side::BUY), quotes, tie_rng);
+        to_rival += fill->mm_id;
+    }
+    CHECK_NEAR(static_cast<double>(to_rival) / orders, 0.5, 0.015);
+}
+
+void test_two_mm_accounting_conserves() {
+    // Whoever fills, cash and contracts only move between traders and MMs.
+    SimConfig config = test_config();
+    MarketMaker mm0(config);
+    MarketMaker mm1(config);
+    std::mt19937 rng(8);
+    std::uniform_real_distribution<double> center(0.2, 0.8);
+    std::bernoulli_distribution buy(0.5);
+    int trader_position = 0;
+    double trader_cash = 0.0;
+    for (int t = 0; t < 2000; ++t) {
+        const double c0 = center(rng), c1 = center(rng);
+        const std::vector<Quote> quotes{make_quote(c0 - 0.02, c0 + 0.02),
+                                        make_quote(c1 - 0.02, c1 + 0.02)};
+        const Side side = buy(rng) ? Side::BUY : Side::SELL;
+        const auto fill = match_best(market_order(TraderType::NOISE, side), quotes, rng);
+        (fill->mm_id == 0 ? mm0 : mm1).process_fill(*fill, 0.5);
+        trader_position -= fill->mm_inventory_change;
+        trader_cash += fill->mm_inventory_change * fill->price;
+    }
+    CHECK(mm0.inventory() + mm1.inventory() == -trader_position);
+    CHECK_NEAR(mm0.cash() + mm1.cash(), -trader_cash, 1e-9);
+}
+
 // --- Trader behavior --------------------------------------------------------
 
 void test_informed_trader_may_decline_to_trade() {
@@ -785,6 +888,11 @@ int main() {
     test_bayes_learning_mm_identifies_its_bias();
     test_bayes_quote_paths_agree_for_signal_estimator();
     test_bayes_rejects_additive_process();
+    test_noise_trade_probability_elasticity();
+    test_flow_likelihood_matches_elastic_traders();
+    test_best_quote_and_routing();
+    test_routing_splits_ties_evenly();
+    test_two_mm_accounting_conserves();
 
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures;

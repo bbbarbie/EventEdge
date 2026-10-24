@@ -5,6 +5,7 @@
 #include <optional>
 #include <random>
 #include <string>
+#include <vector>
 
 #include "bayes_estimator.hpp"
 #include "event_probability.hpp"
@@ -41,6 +42,8 @@ const char* side_to_string(Side side) {
 //                  [--noise-pub X] [--noise-priv X] [--log-detail 0|1]
 //                  [--noise-mm X] [--noise-mm-df X] [--noise-mm-persistence X]
 //                  [--mm-estimator signal|filter|learn]
+//                  [--noise-elasticity X]
+//                  [--rival-bias X] [--rival-noise X] [--rival-spread X]
 //
 // Writes <prefix>_summary.csv always; <prefix>_steps.csv and
 // <prefix>_fills.csv only when --log-detail is 1 (the default).
@@ -86,6 +89,17 @@ int main(int argc, char** argv) {
                 std::cerr << "Unknown --mm-strategy: " << value << '\n';
                 return 1;
             }
+        } else if (flag == "--noise-elasticity") {
+            config.noise_elasticity = std::stod(value);
+        } else if (flag == "--rival-bias") {
+            config.has_rival = true;
+            config.rival_bias = std::stod(value);
+        } else if (flag == "--rival-noise") {
+            config.has_rival = true;
+            config.rival_noise = std::stod(value);
+        } else if (flag == "--rival-spread") {
+            config.has_rival = true;
+            config.rival_spread = std::stod(value);
         } else if (flag == "--mm-estimator") {
             if (value == "signal") {
                 config.mm_estimator = MMEstimator::SIGNAL;
@@ -119,7 +133,8 @@ int main(int argc, char** argv) {
         config.signal_noise_pub < 0.0 || config.signal_noise_priv < 0.0 ||
         config.inventory_aversion < 0.0 ||
         (config.mm_noise_df != 0.0 && !(config.mm_noise_df > 2.0)) ||
-        config.mm_noise_persistence < 0.0 || config.mm_noise_persistence >= 1.0) {
+        config.mm_noise_persistence < 0.0 || config.mm_noise_persistence >= 1.0 ||
+        config.noise_elasticity < 0.0 || config.rival_spread < 0.0) {
         std::cerr << "Invalid configuration values.\n";
         return 1;
     }
@@ -143,6 +158,34 @@ int main(int argc, char** argv) {
         }
         bayes.emplace(config, config.mm_estimator == MMEstimator::BAYES_LEARN);
     }
+    if (config.has_rival && config.mm_estimator != MMEstimator::SIGNAL) {
+        std::cerr << "A rival market maker needs --mm-estimator signal\n";
+        return 1;
+    }
+    // The rival has its own signal-shock stream and the tie-break its own
+    // stream, so adding a rival never moves the latent path or trader signals.
+    std::optional<MarketMaker> rival;
+    std::optional<MMSignal> rival_signal;
+    std::seed_seq rival_seed{config.random_seed, 0x7269766cu};
+    std::mt19937 rival_rng(rival_seed);
+    std::normal_distribution<double> rival_shock(0.0, 1.0);
+    std::seed_seq tie_seed{config.random_seed, 0x74696573u};
+    std::mt19937 tie_rng(tie_seed);
+    if (config.has_rival) {
+        SimConfig rival_config = config;
+        rival_config.calibration_bias = config.rival_bias;
+        rival_config.base_spread = config.rival_spread;
+        rival_config.mm_strategy = MMStrategy::FIXED_SPREAD;
+        rival_config.mm_noise =
+            config.rival_noise >= 0.0 ? config.rival_noise : effective_mm_noise(config);
+        rival_config.mm_noise_df = 0.0;
+        rival_config.mm_noise_persistence = 0.0;
+        rival.emplace(rival_config);
+        rival_signal.emplace(rival_config);
+    }
+    int rival_fill_count = 0;
+    int rival_informed_fill_count = 0;
+
     OrderBook order_book;
     std::mt19937 settlement_rng(config.random_seed * 3u + 3u);
 
@@ -179,7 +222,7 @@ int main(int argc, char** argv) {
         }
         fills_out << "seed,time_step,trader_type,side,quantity,fill_price,"
                      "mm_inventory_change,bid,ask,latent_probability,mm_estimate,"
-                     "mm_inventory_after,mm_cash_after\n";
+                     "mm_inventory_after,mm_cash_after,mm_id\n";
     }
 
     int fill_count = 0;
@@ -207,6 +250,13 @@ int main(int argc, char** argv) {
             quote = market_maker.compute_quote(mm_signal, t);
         }
         order_book.update_quotes(quote);
+        std::vector<Quote> quotes{quote};
+        if (rival) {
+            const double rival_reading =
+                rival_signal->observe(p_true, rival_shock(rival_rng));
+            quotes.push_back(rival->compute_quote(rival_reading, t));
+        }
+        const Quote inside = best_quote(quotes);
         const double mm_error = market_maker.estimated_prob() - p_true;
         mm_error_sum += mm_error;
         mm_squared_error_sum += mm_error * mm_error;
@@ -215,34 +265,44 @@ int main(int argc, char** argv) {
         const double trader_public_signal = prob_process.public_signal();
         const double trader_private_signal = prob_process.private_signal();
         const auto order = trader_agents.generate_order(
-            t, trader_public_signal, trader_private_signal, quote);
+            t, trader_public_signal, trader_private_signal, inside);
 
         // 4. match and process fill
         std::optional<Side> traded_side;
         if (order.has_value()) {
-            const auto fill = order_book.match_order(*order);
+            const auto fill = match_best(*order, quotes, tie_rng);
             if (fill.has_value()) {
                 traded_side = fill->side;
-                market_maker.process_fill(*fill, p_true);
-                ++fill_count;
-                switch (fill->trader_type) {
-                    case TraderType::INFORMED: ++informed_fill_count; break;
-                    case TraderType::VALUE:    ++value_fill_count;    break;
-                    case TraderType::NOISE:    ++noise_fill_count;    break;
-                    case TraderType::NONE:                            break;
+                MarketMaker& filler = fill->mm_id == 0 ? market_maker : *rival;
+                filler.process_fill(*fill, p_true);
+                if (fill->mm_id == 0) {
+                    ++fill_count;
+                    switch (fill->trader_type) {
+                        case TraderType::INFORMED: ++informed_fill_count; break;
+                        case TraderType::VALUE:    ++value_fill_count;    break;
+                        case TraderType::NOISE:    ++noise_fill_count;    break;
+                        case TraderType::NONE:                            break;
+                    }
+                } else {
+                    ++rival_fill_count;
+                    if (fill->trader_type == TraderType::INFORMED) {
+                        ++rival_informed_fill_count;
+                    }
                 }
                 if (log_detail) {
+                    const Quote& filled_quote = quotes[fill->mm_id];
                     fills_out << config.random_seed << ',' << t << ','
                               << trader_type_to_string(fill->trader_type) << ','
                               << side_to_string(fill->side) << ','
                               << fill->quantity << ','
                               << fill->price << ','
                               << fill->mm_inventory_change << ','
-                              << quote.bid << ',' << quote.ask << ','
+                              << filled_quote.bid << ',' << filled_quote.ask << ','
                               << p_true << ','
-                              << market_maker.estimated_prob() << ','
-                              << market_maker.inventory() << ','
-                              << market_maker.cash() << '\n';
+                              << filler.estimated_prob() << ','
+                              << filler.inventory() << ','
+                              << filler.cash() << ','
+                              << fill->mm_id << '\n';
                 }
             }
         }
@@ -288,7 +348,8 @@ int main(int argc, char** argv) {
                    "terminal_cash,terminal_inventory,terminal_pnl,"
                    "mm_noise,mm_noise_df,mm_noise_persistence,"
                    "mm_mean_error,mm_mse,"
-                   "mm_estimator,mm_bias_belief,mm_bias_belief_sd\n";
+                   "mm_estimator,mm_bias_belief,mm_bias_belief_sd,"
+                   "noise_elasticity,has_rival,rival_bias,rival_noise,rival_spread\n";
     summary_out << config.random_seed << ',' << config.num_steps << ','
                 << config.calibration_bias << ',' << config.informed_fraction << ','
                 << config.base_spread << ',' << config.signal_noise_pub << ','
@@ -307,7 +368,36 @@ int main(int argc, char** argv) {
                 << mm_squared_error_sum / config.num_steps << ','
                 << estimator_name << ','
                 << (bayes ? bayes->bias_mean() : 0.0) << ','
-                << (bayes ? bayes->bias_sd() : 0.0) << '\n';
+                << (bayes ? bayes->bias_sd() : 0.0) << ','
+                << config.noise_elasticity << ',' << (config.has_rival ? 1 : 0) << ','
+                << config.rival_bias << ','
+                << (rival_signal ? rival_signal->sigma() : 0.0) << ','
+                << config.rival_spread << '\n';
+
+    // One row per market maker (the MM under study is mm_id 0).
+    std::ofstream mms_out(out_prefix + "_mms.csv");
+    if (!mms_out) {
+        std::cerr << "Failed to open output files with prefix: " << out_prefix << '\n';
+        return 1;
+    }
+    mms_out << std::setprecision(17);
+    mms_out << "seed,mm_id,calibration_bias,mm_noise,spread,fill_count,"
+               "informed_fill_count,terminal_cash,terminal_inventory,terminal_pnl\n";
+    mms_out << config.random_seed << ",0," << config.calibration_bias << ','
+            << mm_signal_model.sigma() << ',' << config.base_spread << ','
+            << fill_count << ',' << informed_fill_count << ','
+            << market_maker.cash() << ',' << market_maker.inventory() << ','
+            << terminal_pnl << '\n';
+    if (rival) {
+        const double rival_pnl = rival->cash()
+            + rival->inventory() * static_cast<double>(event_outcome)
+            - rival->fees_paid();
+        mms_out << config.random_seed << ",1," << config.rival_bias << ','
+                << rival_signal->sigma() << ',' << config.rival_spread << ','
+                << rival_fill_count << ',' << rival_informed_fill_count << ','
+                << rival->cash() << ',' << rival->inventory() << ','
+                << rival_pnl << '\n';
+    }
 
     std::cout << "seed=" << config.random_seed
               << " steps=" << config.num_steps

@@ -1,5 +1,7 @@
 #include "trader_agents.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <optional>
 #include <random>
 
@@ -21,6 +23,14 @@ Order make_market_order(int id, int timestep, TraderType trader_type, Side side)
 }
 
 }  // namespace
+
+double noise_trade_probability(const SimConfig& config, const Quote& quote) {
+    // exp(-0 * x) is exactly 1, so k = 0 reproduces the original 0.30.
+    const double spread = quote.ask - quote.bid;
+    const double scale = std::exp(-config.noise_elasticity *
+                                  (spread - trader_params::kReferenceSpread));
+    return std::min(1.0, kNoiseTradeProbability * scale);
+}
 
 TraderAgents::TraderAgents(const SimConfig& config)
     : config_(config),
@@ -44,11 +54,13 @@ std::optional<Order> TraderAgents::generate_order(
         return value_trader_order(timestep, public_signal, quote);
     }
 
-    return noise_trader_order(timestep);
+    return noise_trader_order(timestep, quote);
 }
 
-std::optional<Order> TraderAgents::noise_trader_order(int timestep) {
-    std::bernoulli_distribution trade_dist(kNoiseTradeProbability);
+std::optional<Order> TraderAgents::noise_trader_order(int timestep, const Quote& quote) {
+    // A Bernoulli draw consumes one uniform whatever its parameter, so the
+    // elasticity never shifts the random stream (common random numbers).
+    std::bernoulli_distribution trade_dist(noise_trade_probability(config_, quote));
     if (!trade_dist(rng_)) {
         return std::nullopt;
     }

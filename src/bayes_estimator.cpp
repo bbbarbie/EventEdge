@@ -168,7 +168,6 @@ double BayesianEstimator::flow_likelihood(const SimConfig& config,
                                           std::optional<Side> trader_side,
                                           const Quote& quote, double p) {
     using trader_params::kMinEdge;
-    using trader_params::kNoiseTradeProbability;
     using trader_params::kValueTraderProbability;
     // Arrival mix exactly as TraderAgents::generate_order draws it.
     const double informed = config.informed_fraction;
@@ -180,11 +179,11 @@ double BayesianEstimator::flow_likelihood(const SimConfig& config,
     const double p_buy =
         informed * prob_signal_above(buy_threshold, p, config.signal_noise_priv) +
         value * prob_signal_above(buy_threshold, p, config.signal_noise_pub) +
-        noise * kNoiseTradeProbability * 0.5;
+        noise * noise_trade_probability(config, quote) * 0.5;
     const double p_sell =
         informed * prob_signal_below(sell_threshold, p, config.signal_noise_priv) +
         value * prob_signal_below(sell_threshold, p, config.signal_noise_pub) +
-        noise * kNoiseTradeProbability * 0.5;
+        noise * noise_trade_probability(config, quote) * 0.5;
 
     if (!trader_side.has_value()) {
         return std::max(0.0, 1.0 - p_buy - p_sell);

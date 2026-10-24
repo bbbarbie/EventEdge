@@ -11,7 +11,11 @@ namespace trader_params {
 inline constexpr double kValueTraderProbability = 0.20;
 inline constexpr double kNoiseTradeProbability = 0.30;
 inline constexpr double kMinEdge = 0.02;  // edge past the quote needed to trade
+inline constexpr double kReferenceSpread = 0.04;  // noise_elasticity is centred here
 }  // namespace trader_params
+
+// Probability that an arriving noise trader trades, given the quote it sees.
+double noise_trade_probability(const SimConfig& config, const Quote& quote);
 
 class TraderAgents {
 public:
@@ -25,7 +29,7 @@ public:
     );
 
 private:
-    std::optional<Order> noise_trader_order(int timestep);
+    std::optional<Order> noise_trader_order(int timestep, const Quote& quote);
     std::optional<Order> value_trader_order(int timestep, double public_signal, const Quote& quote);
     std::optional<Order> informed_trader_order(int timestep, double private_signal, const Quote& quote);
 
