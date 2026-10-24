@@ -219,7 +219,7 @@ def plot_budget(budgets: pd.DataFrame, out_path: Path) -> None:
         ax.set_ylim(0, cap + 1.5)
         cc.style_axis(ax)
     axes[0].set_ylabel("Calibration budget: max |bias| still profitable (¢)", color=cc.INK)
-    axes[-1].legend(frameon=False, fontsize=8, loc="upper right")
+    axes[-1].legend(frameon=False, fontsize=8, loc="lower left")
     fig.suptitle("How much calibration budget does learning buy back?",
                  color=cc.INK, fontsize=12)
     fig.tight_layout()
