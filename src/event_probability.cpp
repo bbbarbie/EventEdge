@@ -1,6 +1,7 @@
 #include "event_probability.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <random>
 #include <utility>
 #include <vector>
@@ -24,6 +25,58 @@ double clamp_probability_martingale(double value) {
 
 }  // namespace
 
+double normal_cdf_value(double z) {
+    return 0.5 * std::erfc(-z / std::sqrt(2.0));
+}
+
+double normal_quantile(double p) {
+    double lo = -10.0;
+    double hi = 10.0;
+    for (int i = 0; i < 80; ++i) {
+        const double mid = 0.5 * (lo + hi);
+        (normal_cdf_value(mid) < p ? lo : hi) = mid;
+    }
+    return 0.5 * (lo + hi);
+}
+
+EventSchedule make_event_schedule(const SimConfig& config) {
+    const int steps = std::max(1, config.num_steps);
+    EventSchedule schedule;
+    schedule.variance.assign(static_cast<std::size_t>(steps) + 1, 0.0);
+
+    // Its own stream: the news calendar never moves the score's shocks.
+    std::seed_seq seed{config.random_seed, 0x6e657773u};
+    std::mt19937 rng(seed);
+    int news = 0;
+    if (config.event_news_count > 0.0 && config.event_news_share > 0.0) {
+        news = std::poisson_distribution<int>(config.event_news_count)(rng);
+    }
+    std::uniform_int_distribution<int> when(1, steps);
+    for (int i = 0; i < news; ++i) {
+        const int step = when(rng);
+        schedule.news_steps.push_back(step);
+        schedule.variance[step] += config.event_news_share / news;
+    }
+    double scheduled_share = 0.0;
+    if (config.event_scheduled_share > 0.0) {
+        scheduled_share = config.event_scheduled_share;
+        schedule.scheduled_step = std::clamp(
+            static_cast<int>(std::lround(config.event_scheduled_at * steps)), 1, steps);
+        schedule.variance[schedule.scheduled_step] += scheduled_share;
+    }
+    // A market with no news that day learns the same total, just steadily.
+    const double trickle =
+        1.0 - scheduled_share - (news > 0 ? config.event_news_share : 0.0);
+    for (int t = 1; t <= steps; ++t) {
+        schedule.variance[t] += trickle / steps;
+    }
+    return schedule;
+}
+
+const EventSchedule& EventProbabilityProcess::event_schedule() const {
+    return schedule_;
+}
+
 EventProbabilityProcess::EventProbabilityProcess(const SimConfig& config)
     : p_true_(clamp_probability(config.true_prob_init)),
       signal_noise_pub_(config.signal_noise_pub),
@@ -34,6 +87,11 @@ EventProbabilityProcess::EventProbabilityProcess(const SimConfig& config)
       shock_event_dist_(latent_dynamics::kShockProbability),
       unit_normal_(0.0, 1.0) {
     process_type_ = config.prob_process;
+    if (process_type_ == ProbProcess::EVENT) {
+        schedule_ = make_event_schedule(config);
+        variance_left_ = 1.0;
+        score_ = normal_quantile(p_true_);
+    }
 }
 
 void EventProbabilityProcess::set_replay_path(std::vector<double> path) {
@@ -54,6 +112,21 @@ std::size_t EventProbabilityProcess::replay_position() const {
 }
 
 void EventProbabilityProcess::step() {
+    if (process_type_ == ProbProcess::EVENT) {
+        const int last = static_cast<int>(schedule_.variance.size()) - 1;
+        if (event_step_ >= last) {
+            return;  // resolved: nothing more to learn
+        }
+        ++event_step_;
+        const double variance = schedule_.variance[event_step_];
+        score_ += std::sqrt(variance) * unit_normal_(rng_);
+        variance_left_ = event_step_ == last ? 0.0 : variance_left_ - variance;
+        p_true_ = variance_left_ > 1e-12
+                      ? normal_cdf_value(score_ / std::sqrt(variance_left_))
+                      : (score_ > 0.0 ? 1.0 : 0.0);
+        return;
+    }
+
     double next_prob = p_true_;
 
     if (process_type_ == ProbProcess::REPLAY) {

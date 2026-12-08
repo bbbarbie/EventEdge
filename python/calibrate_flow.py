@@ -81,6 +81,20 @@ FIXED = ["--prob-process", "martingale", "--initial-prob", "0.5", "--rival-bias"
          "--tick", "0.01", "--post-only", "1", "--max-inventory", "100",
          "--steps", str(NUM_STEPS), "--log-detail", "0"]
 
+# --process event: the same fit on the resolving event process, which adds
+# news that arrives in jumps, market makers who see it late, and informed
+# traders who size their orders to the edge (docs/event_model.md).
+EVENT_PARAMETERS = PARAMETERS + [
+    ("informed_contracts_per_cent", "--informed-size-edge", 0.0, 5.0, 0.0),
+    ("news_count", "--event-news-count", 0.0, 40.0, 0.0),
+    ("news_share", "--event-news-share", 0.0, 0.9, 0.0),
+    ("mm_latency_steps", "--mm-latency", 0.0, 10.0, 0.0),
+]
+EVENT_FIXED = ["--prob-process", "event", "--initial-prob", "0.5", "--rival-bias", "0",
+               "--tick", "0.01", "--post-only", "1", "--max-inventory", "100",
+               "--quote-size", "10", "--steps", str(NUM_STEPS), "--log-detail", "0"]
+SUFFIX = ""
+
 BLUE, ORANGE, INK, MUTED, GRID = "#257de0", "#f47230", "#191919", "#666666", "#e3e3e3"
 
 
@@ -90,9 +104,9 @@ def run_sim(flags: list[str], seed: int) -> dict:
         subprocess.run([str(BINARY), "--seed", str(seed), "--out-prefix", str(prefix),
                         *flags], check=True, capture_output=True)
         row = pd.read_csv(f"{prefix}_summary.csv").iloc[0]
-    return {"fills": float(row["fill_count"]), "edge": float(row["edge_pnl"]),
+    return {"fills": float(row["contracts_filled"]), "edge": float(row["edge_pnl"]),
             "rival_fills": float(row["rival_fill_count"]),
-            "informed_fills": float(row["informed_fill_count"])}
+            "informed_fills": float(row["informed_contracts"])}
 
 
 def run_cells(cells: list[list[str]], seeds: range) -> list[dict]:
@@ -110,8 +124,14 @@ def run_cells(cells: list[list[str]], seeds: range) -> list[dict]:
 
 def param_flags(theta: np.ndarray) -> list[str]:
     flags = []
-    for (_, flag, *_), value in zip(PARAMETERS, theta):
-        flags += [flag, f"{value:.6f}"]
+    for (name, flag, *_), value in zip(PARAMETERS, theta):
+        if name == "informed_contracts_per_cent":
+            # The simulator takes the edge per contract; 0 means one contract.
+            value = 0.01 / value if value > 0.05 else 0.0
+        if name == "mm_latency_steps":
+            flags += [flag, str(int(round(value)))]
+        else:
+            flags += [flag, f"{value:.6f}"]
     return flags
 
 
@@ -312,7 +332,12 @@ def plot(fit_table: pd.DataFrame, bias_table: pd.DataFrame, out: Path) -> None:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.parse_args(argv)
+    parser.add_argument("--process", choices=["martingale", "event"], default="martingale",
+                        help="latent process to calibrate (event adds news, latency, sizing)")
+    args = parser.parse_args(argv)
+    global PARAMETERS, FIXED, SUFFIX
+    if args.process == "event":
+        PARAMETERS, FIXED, SUFFIX = EVENT_PARAMETERS, EVENT_FIXED, "_event"
     if not BINARY.exists():
         print(f"Simulator binary missing at {BINARY}; build it first.")
         return 1
@@ -325,10 +350,11 @@ def main(argv=None) -> int:
     print("Targets from real flow:")
     print(real.round(4).to_string(index=False))
 
-    monopolist = monopolist_implied_informed(real)
-    monopolist.to_csv(RESULTS_DIR / "flow_calibration_monopolist.csv", index=False)
-    print("\nOriginal model, one market maker: informed share implied by the real edge")
-    print(monopolist.round(3).to_string(index=False))
+    if not SUFFIX:
+        monopolist = monopolist_implied_informed(real)
+        monopolist.to_csv(RESULTS_DIR / "flow_calibration_monopolist.csv", index=False)
+        print("\nOriginal model, one market maker: informed share implied by the real edge")
+        print(monopolist.round(3).to_string(index=False))
 
     theta, value = fit(real)
     assumed = np.array([p[4] for p in PARAMETERS])
@@ -340,7 +366,7 @@ def main(argv=None) -> int:
                            "assumed": assumed, "calibrated": theta,
                            "lower_bound": [p[2] for p in PARAMETERS],
                            "upper_bound": [p[3] for p in PARAMETERS]})
-    params.to_csv(RESULTS_DIR / "flow_calibration_params.csv", index=False)
+    params.to_csv(RESULTS_DIR / f"flow_calibration{SUFFIX}_params.csv", index=False)
     print(f"\nCalibrated parameters (loss {value:.2f} on the fitting seeds, "
           f"{loss(sim, real):.2f} on {REPORT_SEEDS} fresh seeds; "
           f"assumed parameters {loss(sim_assumed, real):.2f}):")
@@ -358,7 +384,7 @@ def main(argv=None) -> int:
         "assumed_informed_share_of_fills": sim_assumed["informed_share_of_fills"].to_numpy(),
         "sim_share_of_orders": sim["share_of_orders"].to_numpy(),
     })
-    fit_table.to_csv(RESULTS_DIR / "flow_calibration_fit.csv", index=False)
+    fit_table.to_csv(RESULTS_DIR / f"flow_calibration{SUFFIX}_fit.csv", index=False)
     print("\nFit on fresh seeds:")
     print(fit_table.round(3).to_string(index=False))
 
@@ -368,11 +394,11 @@ def main(argv=None) -> int:
     for column in ("real_edge_c", "sim_edge_c"):
         zero = float(bias_table.loc[np.isclose(bias_table["bias"], 0.0), column].iloc[0])
         bias_table[column.replace("edge_c", "cost_c")] = zero - bias_table[column]
-    bias_table.to_csv(RESULTS_DIR / "flow_calibration_bias.csv", index=False)
+    bias_table.to_csv(RESULTS_DIR / f"flow_calibration{SUFFIX}_bias.csv", index=False)
     print("\nOut of sample, cost of bias at a 4c spread:")
     print(bias_table.round(3).to_string(index=False))
 
-    plot(fit_table, bias_table, RESULTS_DIR / "flow_calibration.png")
+    plot(fit_table, bias_table, RESULTS_DIR / f"flow_calibration{SUFFIX}.png")
     return 0
 
 

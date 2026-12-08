@@ -981,6 +981,107 @@ void test_quote_bounds_apply_skew_and_tick() {
     CHECK_NEAR(a.ask, b.ask, 1e-12);
 }
 
+void test_event_schedule_carries_all_the_information() {
+    SimConfig config = test_config();
+    config.prob_process = ProbProcess::EVENT;
+    config.num_steps = 400;
+    config.event_news_count = 6.0;
+    config.event_news_share = 0.5;
+    config.event_scheduled_at = 0.25;
+    config.event_scheduled_share = 0.3;
+    for (std::uint32_t seed = 1; seed <= 30; ++seed) {
+        config.random_seed = seed;
+        const EventSchedule schedule = make_event_schedule(config);
+        double total = 0.0;
+        for (double v : schedule.variance) {
+            CHECK(v >= 0.0);
+            total += v;
+        }
+        CHECK_NEAR(total, 1.0, 1e-9);
+        CHECK(schedule.scheduled_step == 100);
+        CHECK(schedule.variance[100] >= 0.3);
+        // No news that day: its share trickles in instead of vanishing.
+        if (schedule.news_steps.empty()) {
+            CHECK_NEAR(schedule.variance[1], 0.7 / 400, 1e-12);
+        } else {
+            CHECK(schedule.variance[1] >= 0.2 / 400 - 1e-12);
+        }
+    }
+    CHECK_NEAR(normal_cdf_value(normal_quantile(0.3)), 0.3, 1e-9);
+}
+
+void test_event_process_resolves_and_is_a_martingale() {
+    SimConfig config = test_config();
+    config.prob_process = ProbProcess::EVENT;
+    config.true_prob_init = 0.30;
+    config.num_steps = 200;
+    config.event_news_count = 4.0;
+    config.event_news_share = 0.6;
+    const int runs = 4000;
+    double mid_sum = 0.0;
+    int yes = 0;
+    double largest_step = 0.0;
+    for (int run = 0; run < runs; ++run) {
+        config.random_seed = 1000 + run;
+        EventProbabilityProcess process(config);
+        double previous = process.true_prob();
+        for (int t = 1; t <= config.num_steps; ++t) {
+            process.step();
+            const double p = process.true_prob();
+            CHECK(p >= 0.0 && p <= 1.0);
+            largest_step = std::max(largest_step, std::abs(p - previous));
+            previous = p;
+            if (t == 100) {
+                mid_sum += p;
+            }
+        }
+        // The contract resolves: no coin flip is left for settlement.
+        const double last = process.true_prob();
+        CHECK(last == 0.0 || last == 1.0);
+        yes += last == 1.0 ? 1 : 0;
+        process.step();  // stepping past the close changes nothing
+        CHECK(process.true_prob() == last);
+    }
+    // E[p_t] = p_0 at every t, including the resolution. SE ~ 0.007.
+    CHECK_NEAR(mid_sum / runs, 0.30, 0.02);
+    CHECK_NEAR(static_cast<double>(yes) / runs, 0.30, 0.025);
+    CHECK(largest_step > 0.2);  // news arrives in jumps
+}
+
+void test_event_news_calendar_does_not_move_the_shocks() {
+    // The same seed with and without news uses the same score shocks: with
+    // no news share the path is identical whatever the news count.
+    SimConfig config = test_config();
+    config.prob_process = ProbProcess::EVENT;
+    config.num_steps = 100;
+    EventProbabilityProcess plain(config);
+    config.event_news_count = 9.0;  // share stays zero
+    EventProbabilityProcess counted(config);
+    for (int t = 1; t <= 100; ++t) {
+        plain.step();
+        counted.step();
+        CHECK(plain.true_prob() == counted.true_prob());
+    }
+}
+
+void test_informed_orders_scale_with_the_edge() {
+    SimConfig config = test_config();
+    config.informed_fraction = 1.0;
+    config.informed_size_edge = 0.01;
+    TraderAgents agents(config);
+    Quote quote = make_quote(0.48, 0.50);
+    quote.ask_size = 10;
+    quote.bid_size = 10;
+    const auto small = agents.generate_order(1, 0.5, 0.535, quote);   // 3.5c edge
+    CHECK(small.has_value() && small->quantity == 3);
+    const auto swept = agents.generate_order(2, 0.5, 0.80, quote);    // 30c edge
+    CHECK(swept.has_value() && swept->quantity == 10);                // the whole quote
+    config.informed_size_edge = 0.0;
+    TraderAgents unit(config);
+    const auto one = unit.generate_order(1, 0.5, 0.80, quote);
+    CHECK(one.has_value() && one->quantity == 1);
+}
+
 void test_best_quote_and_routing() {
     const std::vector<Quote> quotes{make_quote(0.50, 0.56), make_quote(0.52, 0.55)};
     const Quote inside = best_quote(quotes);
@@ -1198,6 +1299,10 @@ int main() {
     test_strategic_informed_is_myopic_when_flow_is_two_sided();
     test_gm_quote_prices_in_what_a_fill_reveals();
     test_quote_bounds_apply_skew_and_tick();
+    test_event_schedule_carries_all_the_information();
+    test_event_process_resolves_and_is_a_martingale();
+    test_event_news_calendar_does_not_move_the_shocks();
+    test_informed_orders_scale_with_the_edge();
     test_best_quote_and_routing();
     test_routing_splits_ties_evenly();
     test_two_mm_accounting_conserves();

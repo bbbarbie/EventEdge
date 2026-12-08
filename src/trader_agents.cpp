@@ -127,7 +127,20 @@ std::optional<Order> TraderAgents::informed_trader_order(
     if (rationing) {
         remember_opportunity(*side, edge);
     }
-    return make_market_order(++order_id_counter_, timestep, TraderType::INFORMED, *side);
+    Order order =
+        make_market_order(++order_id_counter_, timestep, TraderType::INFORMED, *side);
+    if (config_.informed_size_edge > 0.0) {
+        int size = static_cast<int>(std::floor(edge / config_.informed_size_edge + 1e-9));
+        size = std::min(size, *side == Side::BUY ? quote.ask_size : quote.bid_size);
+        if (config_.informed_capacity > 0) {
+            // Up to the limit when adding; flat and no further when reducing.
+            const int signed_position =
+                *side == Side::BUY ? informed_position_ : -informed_position_;
+            size = std::min(size, config_.informed_capacity - signed_position);
+        }
+        order.quantity = std::max(1, size);
+    }
+    return order;
 }
 
 void TraderAgents::record_fill(const Fill& fill) {

@@ -112,6 +112,11 @@ std::optional<std::vector<double>> read_prob_path(const std::string& file) {
 //                  [--value-fraction X] [--noise-trade-prob X] [--min-edge X]
 //                  [--tick X] [--maker-fee X] [--max-inventory N] [--post-only 0|1]
 //                  [--mm-quote spread|gm] [--gm-markup X]
+//                  [--prob-process additive|martingale|replay|event]
+//                  [--event-news-count X] [--event-news-share X]
+//                  [--event-scheduled-at X] [--event-scheduled-share X]
+//                  [--mm-latency N] [--mm-pause-window N] [--mm-cooldown N]
+//                  [--quote-size N] [--informed-size-edge X]
 //                  [--informed-strategy myopic|strategic] [--informed-capacity N]
 //
 // --prob-path replays a real probability path (python/kalshi.py) as the
@@ -197,6 +202,24 @@ int main(int argc, char** argv) {
             config.max_inventory = std::stoi(value);
         } else if (flag == "--post-only") {
             config.post_only = std::stoi(value) != 0;
+        } else if (flag == "--quote-size") {
+            config.quote_size = std::stoi(value);
+        } else if (flag == "--informed-size-edge") {
+            config.informed_size_edge = std::stod(value);
+        } else if (flag == "--event-news-count") {
+            config.event_news_count = std::stod(value);
+        } else if (flag == "--event-news-share") {
+            config.event_news_share = std::stod(value);
+        } else if (flag == "--event-scheduled-at") {
+            config.event_scheduled_at = std::stod(value);
+        } else if (flag == "--event-scheduled-share") {
+            config.event_scheduled_share = std::stod(value);
+        } else if (flag == "--mm-latency") {
+            config.mm_latency = std::stoi(value);
+        } else if (flag == "--mm-pause-window") {
+            config.mm_pause_window = std::stoi(value);
+        } else if (flag == "--mm-cooldown") {
+            config.mm_cooldown = std::stoi(value);
         } else if (flag == "--mm-quote") {
             if (value == "spread") {
                 config.gm_quotes = false;
@@ -238,6 +261,8 @@ int main(int argc, char** argv) {
                 config.prob_process = ProbProcess::LOGISTIC_MARTINGALE;
             } else if (value == "replay") {
                 config.prob_process = ProbProcess::REPLAY;
+            } else if (value == "event") {
+                config.prob_process = ProbProcess::EVENT;
             } else {
                 std::cerr << "Unknown --prob-process: " << value << '\n';
                 return 1;
@@ -295,6 +320,13 @@ int main(int argc, char** argv) {
         config.tick < 0.0 || config.maker_fee_rate < 0.0 || config.max_inventory < 0 ||
         (config.post_only && !config.has_rival) ||
         config.gm_markup < 0.0 || config.informed_capacity < 0 ||
+        config.quote_size < 1 || config.informed_size_edge < 0.0 ||
+        config.event_news_count < 0.0 || config.event_news_share < 0.0 ||
+        config.event_scheduled_share < 0.0 ||
+        config.event_news_share + config.event_scheduled_share > 1.0 + 1e-12 ||
+        config.event_scheduled_at < 0.0 || config.event_scheduled_at > 1.0 ||
+        config.mm_latency < 0 || config.mm_pause_window < 0 || config.mm_cooldown < 0 ||
+        (config.mm_latency > 0 && config.mm_estimator != MMEstimator::SIGNAL) ||
         (config.gm_quotes && config.mm_estimator == MMEstimator::SIGNAL) ||
         (config.informed_strategic && config.informed_capacity == 0) ||
         !(config.true_prob_init > 0.0 && config.true_prob_init < 1.0)) {
@@ -409,14 +441,28 @@ int main(int argc, char** argv) {
     double mm_error_sum = 0.0;
     double mm_squared_error_sum = 0.0;
 
+    // What the market makers see: the probability mm_latency steps ago.
+    std::vector<double> prob_history{prob_process.true_prob()};
+    const int scheduled_step = prob_process.event_schedule().scheduled_step;
+    int bid_pulled_until = 0;  // last step on which that side stays pulled
+    int ask_pulled_until = 0;
+    long contracts_filled = 0;
+    long informed_contracts = 0;
+    int paused_steps = 0;
+    int pulled_rejects = 0;
+    int quoted_steps = 0;
+
     for (int t = 1; t <= config.num_steps; ++t) {
         // 1. latent probability evolves
         prob_process.step();
         const double p_true = prob_process.true_prob();
+        prob_history.push_back(p_true);
+        const double p_seen = prob_history[static_cast<std::size_t>(
+            std::max(0, t - config.mm_latency))];
 
         // 2. MM observes its own noisy signal and posts a quote
         const double mm_signal =
-            mm_signal_model.observe(p_true, prob_process.standard_normal());
+            mm_signal_model.observe(p_seen, prob_process.standard_normal());
         Quote quote;
         if (bayes) {
             // The MM sees signal + the bias it does not know it has.
@@ -436,7 +482,7 @@ int main(int argc, char** argv) {
         std::vector<Quote> quotes{quote};
         if (rival) {
             const double rival_reading =
-                rival_signal->observe(p_true, rival_shock(rival_rng));
+                rival_signal->observe(p_seen, rival_shock(rival_rng));
             quotes.push_back(rival->compute_quote(rival_reading, t));
             if (config.post_only) {
                 // A resting order cannot sit at or through the rival's quote.
@@ -446,6 +492,19 @@ int main(int argc, char** argv) {
                 quotes[0] = quote;
                 order_book.update_quotes(quote);
             }
+        }
+        // Pulled sides. The quote the market maker would have posted is kept
+        // for the logs; traders see a price nobody can trade at, and any
+        // order that still reaches a pulled side is dropped.
+        const bool paused = config.mm_pause_window > 0 && scheduled_step > 0 &&
+                            std::abs(t - scheduled_step) <= config.mm_pause_window;
+        const bool bid_pulled = paused || t <= bid_pulled_until;
+        const bool ask_pulled = paused || t <= ask_pulled_until;
+        if (bid_pulled) quotes[0].bid = 0.0;
+        if (ask_pulled) quotes[0].ask = 1.0;
+        if (paused) ++paused_steps;
+        if (!bid_pulled && !ask_pulled) {
+                ++quoted_steps;
         }
         const Quote inside = best_quote(quotes);
         const double mm_error = market_maker.estimated_prob() - p_true;
@@ -470,6 +529,15 @@ int main(int argc, char** argv) {
                 ++limit_rejects;
                 fill.reset();
             }
+            if (fill.has_value() && fill->mm_id == 0 &&
+                (fill->side == Side::SELL ? bid_pulled : ask_pulled)) {
+                ++pulled_rejects;
+                fill.reset();
+            }
+            if (fill.has_value() && fill->mm_id == 0 && config.mm_cooldown > 0) {
+                (fill->side == Side::SELL ? bid_pulled_until : ask_pulled_until) =
+                    t + config.mm_cooldown;
+            }
             if (fill.has_value()) {
                 traded_side = fill->side;
                 MarketMaker& filler = fill->mm_id == 0 ? market_maker : *rival;
@@ -486,6 +554,10 @@ int main(int argc, char** argv) {
                     spread_capture += change * (mid - fill->price);
                     edge_pnl += change * (p_true - fill->price);
                     ++fill_count;
+                    contracts_filled += fill->quantity;
+                    if (fill->trader_type == TraderType::INFORMED) {
+                        informed_contracts += fill->quantity;
+                    }
                     switch (fill->trader_type) {
                         case TraderType::INFORMED: ++informed_fill_count; break;
                         case TraderType::VALUE:    ++value_fill_count;    break;
@@ -548,6 +620,7 @@ int main(int argc, char** argv) {
     const char* process_name =
         config.prob_process == ProbProcess::LOGISTIC_MARTINGALE ? "martingale"
         : config.prob_process == ProbProcess::REPLAY            ? "replay"
+        : config.prob_process == ProbProcess::EVENT             ? "event"
                                                                 : "additive";
     const char* estimator_name =
         config.mm_estimator == MMEstimator::BAYES_LEARN ? "learn"
@@ -571,7 +644,11 @@ int main(int argc, char** argv) {
                    "rival_fill_count,limit_rejects,"
                    "mm_quote,gm_markup,mean_quoted_spread,"
                    "informed_strategy,informed_capacity,informed_trade_count,"
-                   "informed_profit,informed_position\n";
+                   "informed_profit,informed_position,"
+                   "event_news_count,event_news_share,event_scheduled_at,"
+                   "event_scheduled_share,news_items,mm_latency,mm_pause_window,"
+                   "mm_cooldown,paused_steps,pulled_rejects,"
+                   "quote_size,informed_size_edge,contracts_filled,informed_contracts\n";
     summary_out << config.random_seed << ',' << config.num_steps << ','
                 << config.calibration_bias << ',' << config.informed_fraction << ','
                 << config.base_spread << ',' << config.signal_noise_pub << ','
@@ -604,10 +681,18 @@ int main(int argc, char** argv) {
                 << spread_capture << ',' << edge_pnl << ','
                 << rival_fill_count << ',' << limit_rejects << ','
                 << (config.gm_quotes ? "gm" : "spread") << ',' << config.gm_markup << ','
-                << quoted_spread_sum / config.num_steps << ','
+                << (quoted_steps > 0 ? quoted_spread_sum / quoted_steps : 0.0) << ','
                 << (config.informed_strategic ? "strategic" : "myopic") << ','
                 << config.informed_capacity << ',' << informed_trade_count << ','
-                << informed_profit << ',' << trader_agents.informed_position() << '\n';
+                << informed_profit << ',' << trader_agents.informed_position() << ','
+                << config.event_news_count << ',' << config.event_news_share << ','
+                << config.event_scheduled_at << ',' << config.event_scheduled_share << ','
+                << prob_process.event_schedule().news_steps.size() << ','
+                << config.mm_latency << ',' << config.mm_pause_window << ','
+                << config.mm_cooldown << ',' << paused_steps << ','
+                << pulled_rejects << ','
+                << config.quote_size << ',' << config.informed_size_edge << ','
+                << contracts_filled << ',' << informed_contracts << '\n';
 
     // One row per market maker (the MM under study is mm_id 0).
     std::ofstream mms_out(out_prefix + "_mms.csv");

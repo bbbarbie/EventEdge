@@ -30,7 +30,13 @@ enum class ProbProcess {
     // Replay an externally supplied probability path (e.g. a Kalshi market's
     // traded price series, see python/kalshi.py). No synthetic dynamics: the
     // path is the latent truth, step t reads row t-1.
-    REPLAY
+    REPLAY,
+    // An event that resolves (event_probability.hpp): the probability is
+    // P(score ends above zero | score so far), a martingale that reaches
+    // exactly 0 or 1 at the last step. Information arrives as a steady
+    // trickle, as surprise news at random times, and at one scheduled
+    // announcement, in the proportions set by the event_* fields.
+    EVENT
 };
 
 enum class MMStrategy {
@@ -137,8 +143,29 @@ struct SimConfig {
     // caps the informed traders' net position, in contracts. A strategic
     // informed trader rations that capacity: it trades only when the edge on
     // offer is among the best it expects to see before the market closes.
+    // informed_size_edge > 0 lets informed traders size their orders: one
+    // contract per that much edge, at least one and at most the size quoted
+    // (quote_size). A stale quote after news is then swept, not nibbled.
+    double informed_size_edge = 0.0;
     bool informed_strategic = false;
     int informed_capacity = 0;
+    // The EVENT process. Shares are of the total information that resolves
+    // the event; what is left after news and the announcement trickles in
+    // evenly. event_news_count is the expected number of surprise news items
+    // (Poisson); event_scheduled_at is the announcement's time as a fraction
+    // of the market's life.
+    double event_news_count = 0.0;
+    double event_news_share = 0.0;
+    double event_scheduled_at = 0.5;
+    double event_scheduled_share = 0.0;
+    // How the market makers cope with news. mm_latency: their signals
+    // describe the probability that many steps ago (traders see the present).
+    // mm_pause_window: the market maker under study posts no quotes within
+    // that many steps of the scheduled announcement. mm_cooldown: after a
+    // fill it pulls the side that was hit for that many steps.
+    int mm_latency = 0;
+    int mm_pause_window = 0;
+    int mm_cooldown = 0;
     double inventory_aversion = 0.0;  // quote-center shift per contract of inventory
     double initial_cash = 0.0;
     int initial_inventory = 0;
