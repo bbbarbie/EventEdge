@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import os
 import statistics
@@ -553,9 +554,15 @@ MANIFEST_COLUMNS = ["ticker", "event_ticker", "series_ticker", "outcome", "open_
 def select_markets(markets: Sequence[dict], *, min_volume: float, max_volume: float,
                    per_event: int, max_events: int) -> list[dict]:
     """Pick the markets to backtest from one series' settled markets: a
-    yes/no result, volume inside [min_volume, max_volume], the `per_event`
-    highest-volume markets of each event, and the `max_events` most recently
-    closed events. Nothing here looks at prices or at the result itself."""
+    yes/no result, volume inside [min_volume, max_volume], `per_event`
+    markets of each event, and the `max_events` most recently closed events.
+
+    Within an event the pick is by a hash of the ticker, i.e. arbitrary but
+    reproducible. It must not be by volume: in a ladder of strikes the
+    busiest one is the strike the outcome ended up near, so "highest volume"
+    selects markets whose price reversed late, which makes prices look
+    miscalibrated and the flow look more toxic than it was. The volume floor
+    is a liquidity filter and should stay low for the same reason."""
     by_event: dict[str, list[dict]] = {}
     for market in markets:
         if market_outcome(market) is None:
@@ -568,7 +575,7 @@ def select_markets(markets: Sequence[dict], *, min_volume: float, max_volume: fl
                     reverse=True)[:max_events]
     chosen: list[dict] = []
     for _, group in events:
-        group.sort(key=lambda m: (-market_volume(m), m["ticker"]))
+        group.sort(key=lambda m: hashlib.sha1(m["ticker"].encode()).hexdigest())
         chosen.extend(group[:per_event])
     return chosen
 
@@ -628,7 +635,7 @@ def write_manifest(rows: Sequence[dict], out_dir: Path = BACKTEST_DIR) -> Path:
     return out
 
 
-def collect(series: Sequence[str], *, days: float = 30.0, min_volume: float = 5000.0,
+def collect(series: Sequence[str], *, days: float = 30.0, min_volume: float = 1000.0,
             max_volume: float = 300000.0, per_event: int = 1, max_events: int = 40,
             max_trade_pages: int = 40, out_dir: Path = BACKTEST_DIR,
             now: int | None = None, log=print) -> Path:
@@ -712,7 +719,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_collect.add_argument("--series", nargs="+", required=True)
     p_collect.add_argument("--days", type=float, default=30.0,
                            help="markets that closed in the last N days")
-    p_collect.add_argument("--min-volume", type=float, default=5000.0)
+    p_collect.add_argument("--min-volume", type=float, default=1000.0,
+                           help="liquidity floor in contracts; keep it low")
     p_collect.add_argument("--max-volume", type=float, default=300000.0)
     p_collect.add_argument("--per-event", type=int, default=1)
     p_collect.add_argument("--max-events", type=int, default=40)

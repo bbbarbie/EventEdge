@@ -89,6 +89,18 @@ Full write-up: [docs/calibration_cost.md](docs/calibration_cost.md).
 
 ![Learning buys back the budget](results/bayes_learning_budget.png)
 
+### 8. On real order flow, a market-following market maker loses at every spread
+
+Results 1–7 simulate the traders. [docs/backtest.md](docs/backtest.md) does not: it rests the quotes in 431 settled Kalshi markets (421,487 real trades, 20 series) and settles at the real outcomes.
+
+- **Every spread from 1¢ to 12¢ loses**, 1.9–2.9¢ per contract at the back of the queue and 0.8–1.8¢ at the front. At a 4¢ spread a fill earns 2.1¢ against the mid and the market then moves 4.4¢ against it.
+- **Bias costs about 0.25–0.3¢ per contract per cent of bias** beyond a flat ±2¢ zone: the simulator's shape at about half its slope.
+- **Inventory skew, which rescued the simulated market maker, makes this one worse**: it trades more, and every contract loses.
+- **Market prices were close to calibrated** (slope 1.26 [1.05, 1.63]), and the closing price explains almost none of the loss.
+- Picking the busiest market in each event made the same prices look badly miscalibrated (slope 0.52). The sample is now drawn by a rule that cannot see how a market traded.
+
+![Real-flow P&L decomposition](results/backtest_decomposition.png)
+
 ## Model
 
 **Latent probability.** A hidden true probability `p_true` evolves by one of two synthetic processes, or replays a real Kalshi price path (`--prob-path`, see below). Default (`--prob-process additive`): a Gaussian random walk (σ=0.01 per step) with occasional jumps (2% chance of a σ=0.05 shock), clamped to [0.01, 0.99] — simple, but the clamp induces drift near the bounds. Alternative (`--prob-process martingale`): `Δp = σ·p(1−p)·Z` with vol matched to the additive process at p=0.6 — a true martingale that stays in (0, 1) naturally (the safety clamp at 1e-6 binds only on rare boundary-hugging steps, where its P&L effect is ~1e-6). Clip counts are tracked in both cases. At the end of a run the event outcome is drawn `Y ~ Bernoulli(p_true(T))` and all open inventory settles at Y.
@@ -112,7 +124,7 @@ Sides are from the **trader's** perspective: trader BUY fills at the ask and *de
 ```bash
 mkdir -p build && cd build
 cmake .. && cmake --build .
-ctest --output-on-failure          # 41 C++ test functions (~30.6k checks) + Kalshi Python tests
+ctest --output-on-failure          # simulator and backtest unit tests (C++) + Kalshi data-layer tests (Python)
 ./eventedge --seed 42 --steps 2000 --bias 0.05 --informed-fraction 0.3 \
             --mm-strategy inventory --inventory-aversion 0.002 \
             --out-prefix ../data/demo
@@ -137,7 +149,31 @@ python3 python/real_miscalibration.py       # real-market miscalibration shapes
 
 Every run is fully determined by `(seed, config)`; per-component RNG streams are derived from the base seed. Sweeps run 30 seeds per parameter point and report means with 95% CIs.
 
-## Real data: Kalshi replay
+## Real data: historical backtest
+
+`eventedge_backtest` is the part of the project with no simulation in it. It rests the market maker's bid and ask in a real, settled Kalshi market and replays that market's actual trade tape against them. There is no latent probability, no trader model and no random number, so a run is a pure function of the data and the policy.
+
+```bash
+python3 python/kalshi.py collect --series KXHIGHNY KXNBATOTAL --days 45   # trade tapes, quotes, results
+python3 python/kalshi_backtest.py                                          # policy sweeps -> results/backtest_*
+./build/eventedge_backtest --markets data/kalshi_bt/manifest.csv --spread 0.04 --bias 0.02 --log-detail 1
+```
+
+**Fills.** A real trade fills us only when it shows somebody would have traded at our price or worse (`include/backtest.hpp`):
+
+- *Through*: a trade printed strictly beyond our quote. Whoever sold below our bid would have sold to us first. Filled at our price, for at most our size.
+- *Touch*: a trade printed exactly at our quote with the taker on the right side. Our place in the queue is unknown, so we receive `--touch-fill` of the size: 0 (the default) is the back of the queue, 1 the front.
+- *Cross*: a real top-of-book snapshot shows the other side at or through our resting quote.
+
+**Truth.** The settled outcome is the only ground truth: terminal P&L is `cash + inventory × Y − fees`. The market's price is a *reference*, used to place quotes and to measure markouts, never the true probability. Whether it was a good probability is a result (`results/backtest_calibration.csv`). The P&L decomposes exactly into spread capture against the market mid, the market's move from the fill to the close, and the gap between the last price and the outcome.
+
+**What the market maker knows.** Every trade as it prints, plus the real best bid and ask once a minute (Kalshi publishes no historical order book, only 1-minute candles). Between snapshots the book is inferred from trades. A quote uses information at least `--latency` old and never the event that fills it; `--cooldown` pauses a side after it is hit. Quotes are post-only, rounded away from the centre to the market's tick, and capped by `--max-inventory`.
+
+Tests: `tests/test_backtest.cpp` (fill rules, accounting, exact decomposition, no look-ahead) and `tests/test_backtest.py` (data layer against a local fake server, round trip through the binary). Results and caveats: [docs/backtest.md](docs/backtest.md).
+
+## Real data: Kalshi replay (simulated flow on a real path)
+
+This older mode is not a backtest: it replays a real price path as the simulator's latent truth, but the traders and fills are still simulated, and it scores the market maker against the very price it is trying to beat. Use the historical backtest above for anything about real performance.
 
 The latent probability can be a real market instead of a synthetic process. `python/kalshi.py` pulls a binary contract's price history from Kalshi's public trade API (unauthenticated GET endpoints only: markets, trades, candlesticks; nothing is placed or sent) and writes a replay path; the binary consumes it with `--prob-path`, and a settled market's real result replaces the settlement draw with `--outcome yes|no`.
 
@@ -163,14 +199,15 @@ The summary CSV gains two columns, `outcome_source` (`draw`/`forced`) and `prob_
 include/, src/    C++ simulation core (probability process, traders, MM, matching)
 tests/            dependency-free unit tests (run via ctest)
 python/           experiment orchestration and analysis; kalshi.py is the data layer
-data/             raw run output and fetched Kalshi paths (generated)
+src/backtest*.cpp historical backtest engine and its executable (no simulation)
+data/             raw run output and fetched Kalshi data (generated, not committed)
 results/          charts and aggregated CSVs (generated)
 ```
 
 ## Limitations
 
-The matching model is one price level per market maker with unit-size market orders — no order book depth, queues or latency, and at most one rival. The default clamped additive walk is not a martingale near its bounds; the headline sweeps use it for continuity, and the martingale process (result 5) quantifies exactly how much of the settlement term the artifact explains. Markout confidence intervals treat fills as independent, but all fills within a seed share one settlement draw and one latent path, so settlement-horizon CIs are somewhat optimistic — the same shared-path correlation is why the drift check needs 100 seeds. The informed trader's edge threshold and the value/noise arrival rates are fixed constants rather than swept parameters.
+The historical backtest has its own list in [docs/backtest.md](docs/backtest.md): chiefly that Kalshi publishes no historical order book, so queue position is bracketed rather than modelled, and that replaying a tape ignores market impact. For the simulator: the matching model is one price level per market maker with unit-size market orders — no order book depth, queues or latency, and at most one rival. The default clamped additive walk is not a martingale near its bounds; the headline sweeps use it for continuity, and the martingale process (result 5) quantifies exactly how much of the settlement term the artifact explains. Markout confidence intervals treat fills as independent, but all fills within a seed share one settlement draw and one latent path, so settlement-horizon CIs are somewhat optimistic — the same shared-path correlation is why the drift check needs 100 seeds. The informed trader's edge threshold and the value/noise arrival rates are fixed constants rather than swept parameters.
 
 ## Extensions
 
-Adverse-selection loss vs signal-quality gap; adaptive spreads (`ADAPTIVE_SPREAD` is stubbed); a learning rival; quotes set at E[p | trade] (full Glosten–Milgrom) instead of mean ± half-spread; limit orders and queue position; calibration-score vs profitability frontier across quoting policies.
+A live order-book recorder, so the backtest can model queue position instead of bracketing it; quoting policies that react to flow (the pause-after-fill result in docs/backtest.md); calibrating the simulator's trader mix to the real markouts. Adverse-selection loss vs signal-quality gap; adaptive spreads (`ADAPTIVE_SPREAD` is stubbed); a learning rival; quotes set at E[p | trade] (full Glosten–Milgrom) instead of mean ± half-spread; limit orders and queue position; calibration-score vs profitability frontier across quoting policies.

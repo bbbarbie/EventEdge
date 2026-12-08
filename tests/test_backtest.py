@@ -116,10 +116,25 @@ class Selection(unittest.TestCase):
         ]
         chosen = kalshi.select_markets(markets, min_volume=5000, max_volume=300000,
                                        per_event=1, max_events=2)
-        self.assertEqual([m["ticker"] for m in chosen], ["A-2", "D-1"])
+        self.assertEqual([m["event_ticker"] for m in chosen], ["A", "D"])
         both = kalshi.select_markets(markets, min_volume=5000, max_volume=300000,
                                      per_event=2, max_events=1)
-        self.assertEqual([m["ticker"] for m in both], ["A-2", "A-1"])
+        self.assertEqual(sorted(m["ticker"] for m in both), ["A-1", "A-2"])
+
+    def test_pick_within_an_event_ignores_volume(self):
+        # Across many two-market events the busier market must be picked
+        # about half the time, and the pick must not change between calls.
+        markets = []
+        for i in range(200):
+            markets.append(market(f"E{i}-LO", f"E{i}", 6000))
+            markets.append(market(f"E{i}-HI", f"E{i}", 90000))
+        pick = lambda: kalshi.select_markets(markets, min_volume=5000, max_volume=300000,
+                                             per_event=1, max_events=500)
+        chosen = pick()
+        self.assertEqual(len(chosen), 200)
+        busier = sum(m["ticker"].endswith("-HI") for m in chosen)
+        self.assertTrue(70 <= busier <= 130, busier)
+        self.assertEqual([m["ticker"] for m in chosen], [m["ticker"] for m in pick()])
 
 
 class _FakeKalshi(BaseHTTPRequestHandler):
