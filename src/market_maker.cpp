@@ -41,8 +41,15 @@ Quote MarketMaker::compute_quote_at(double estimate, int timestamp) {
             estimated_prob_ - config_.inventory_aversion * inventory_);
     }
 
-    quote.bid = clamp_probability(quote_center - half_spread);
-    quote.ask = clamp_probability(quote_center + half_spread);
+    double bid = quote_center - half_spread;
+    double ask = quote_center + half_spread;
+    if (config_.tick > 0.0) {
+        // Onto the price grid, away from the centre: never tighter than asked.
+        bid = std::floor(bid / config_.tick + 1e-7) * config_.tick;
+        ask = std::ceil(ask / config_.tick - 1e-7) * config_.tick;
+    }
+    quote.bid = clamp_probability(bid);
+    quote.ask = clamp_probability(ask);
 
     return quote;
 }
@@ -57,6 +64,10 @@ void MarketMaker::process_fill(const Fill& fill, double true_prob_for_mtm) {
     }
 
     fees_paid_ += config_.transaction_cost * fill.quantity;
+    if (config_.maker_fee_rate > 0.0) {
+        fees_paid_ += config_.maker_fee_rate * fill.quantity * fill.price *
+                      (1.0 - fill.price);
+    }
     realized_pnl_ = cash_ - fees_paid_;
     unrealized_pnl_ = inventory_ * true_prob_for_mtm;
 }

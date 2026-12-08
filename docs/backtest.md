@@ -128,6 +128,20 @@ Kalshi's maker fee, where one applies (1.75% of `p(1−p)`), takes a further 0.3
 
 The sign of the result does not depend on the fill assumptions. Its size does, by about a factor of two.
 
+### Queue position, fee rounding and capital
+
+`--queue-ahead N` replaces the back/front bracket with a queue: after each requote, N contracts must trade at our price before we share in a print there. At a 4¢ spread (`results/backtest_mechanics.csv`):
+
+| Contracts ahead | Never filled at touch | 1,000 | 200 | 50 | 10 | 0 |
+|---|---|---|---|---|---|---|
+| ¢ per contract | −2.41 | −2.35 | −2.24 | −2.00 | −1.63 | −1.45 |
+
+Queue position matters only near the front: being 200 contracts back is already almost as bad as never being filled at the touch. The same holds at 1¢ (−1.88 to −0.77) and 2¢ (−2.01 to −1.11).
+
+Kalshi rounds fees up to the next cent on each fill (`--fee-round-up 0.01`). On small fills that turns the 0.33¢ maker fee into 0.45¢, for −2.86¢ per contract all in.
+
+The backtest also tracks collateral: the worst-case loss on the open position. At a 4¢ spread it peaks at $32 per market and totals 15,400 dollar-days over the sample. Financing that at 5% a year costs 0.001¢ per contract, which is nothing; the return on peak capital is −27%, which is the number that matters.
+
 ## 6. Was the market price a good probability?
 
 ![Calibration](../results/backtest_calibration.png)
@@ -146,7 +160,7 @@ It was an artifact. Many events are ladders of strikes ("Bitcoin above $47,600 a
 
 ## Limitations
 
-- **No historical order book.** Kalshi publishes trades and 1-minute top-of-book candles, not depth. Between snapshots the book is inferred from trades, so this market maker is slower to see the book move than a real one with a live feed, which overstates cross fills. Queue position is bracketed (back / front), not modelled.
+- **No historical order book.** Kalshi publishes trades and 1-minute top-of-book candles, not depth. Between snapshots the book is inferred from trades, so this market maker is slower to see the book move than a real one with a live feed, which overstates cross fills. Queue position is a parameter (`--queue-ahead`), not an observation.
 - **No market impact.** The tape is replayed as it happened. Our quotes would have changed what others did; at 0.5% of volume that is small, at larger size it is not.
 - **A volume floor remains.** Markets under 1,000 contracts are excluded as untradeable, and those over 300,000 to bound the download. Both use realised volume, so a milder form of the sampling trap may survive.
 - **Six weeks, 20 series, one market per event.** Sports, weather and financial dailies dominate. Nothing here covers elections or long-dated markets.

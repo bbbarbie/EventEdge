@@ -20,6 +20,7 @@ Outputs (results/):
   backtest_inventory.csv      inventory skew, at three biases
   backtest_latency.csv        stale information, and pausing after a fill
   backtest_fill_model.csv     sensitivity to the fill assumptions
+  backtest_mechanics.csv      queue position, fee rounding, collateral
   backtest_by_series.csv      baseline policy by market family
   backtest_calibration.csv    market price vs outcome, by price bucket
   backtest_decomposition.png  where the P&L per contract comes from
@@ -59,7 +60,7 @@ RESULTS_DIR = REPO_ROOT / "results"
 BASE = {
     "spread": 0.04, "bias": 0.0, "inventory-aversion": 0.0, "quote-size": 10.0,
     "max-inventory": 100.0, "latency": 1.0, "cooldown": 0.0, "touch-fill": 0.0,
-    "cross-fill": 1.0, "maker-fee": 0.0,
+    "queue-ahead": 0.0, "cross-fill": 1.0, "maker-fee": 0.0, "fee-round-up": 0.0,
 }
 SPREADS = [0.01, 0.02, 0.04, 0.06, 0.08, 0.12]
 TOUCH_FILLS = [0.0, 0.5, 1.0]
@@ -67,6 +68,9 @@ BIASES = [-0.10, -0.08, -0.06, -0.04, -0.02, 0.0, 0.02, 0.04, 0.06, 0.08, 0.10]
 AVERSIONS = [0.0, 0.0002, 0.0005, 0.001, 0.002]
 LATENCIES = [0.0, 1.0, 5.0, 30.0, 120.0]
 COOLDOWNS = [0.0, 5.0, 30.0, 120.0, 600.0]
+QUEUES_AHEAD = [0.0, 10.0, 50.0, 200.0, 1000.0]
+KALSHI_MAKER_FEE = 0.0175
+FINANCING_RATE = 0.05   # annual cost of the collateral, for the capital table
 HORIZONS = [60, 600, 3600]
 BOOTSTRAP_DRAWS = 2000
 MAX_WORKERS = 4
@@ -160,6 +164,15 @@ def summarise(frame: pd.DataFrame, label: dict) -> dict:
         name = "pnl" if column == "terminal_pnl" else column
         point, lo, hi = ratio_interval(frame, 100.0 * frame[column], frame["volume_filled"])
         row[f"{name}_c"], row[f"{name}_c_lo"], row[f"{name}_c_hi"] = point, lo, hi
+    # Collateral: what the position could lose at settlement, per market.
+    row["peak_capital_per_market"] = frame["peak_capital"].mean()
+    row["capital_dollar_days"] = frame["capital_seconds"].sum() / 86400.0
+    peak = frame["peak_capital"].sum()
+    row["return_on_peak_capital"] = frame["terminal_pnl"].sum() / peak if peak > 0 else np.nan
+    row["financing_c"] = (100.0 * FINANCING_RATE * row["capital_dollar_days"] / 365.0
+                          / row["contracts_filled"]) if row["contracts_filled"] > 0 else np.nan
+    row["fees_c"] = (100.0 * frame["fees"].sum() / row["contracts_filled"]
+                     if row["contracts_filled"] > 0 else np.nan)
     row["brier_mm"] = frame["brier_mm"].mean()
     row["brier_market"] = frame["brier_market"].mean()
     return row
@@ -266,6 +279,8 @@ def plot_bias(table: pd.DataFrame, out: Path) -> None:
     colours = {0.0: BLUE, 1.0: ORANGE}
     names = {0.0: "Back of the queue (pessimistic)", 1.0: "Front of the queue (optimistic)"}
     for touch, group in table.groupby("touch_fill"):
+        if touch not in colours:
+            continue
         group = group.sort_values("bias")
         x = 100 * group["bias"]
         ax.fill_between(x, group["pnl_c_lo"], group["pnl_c_hi"],
@@ -347,7 +362,7 @@ def main(argv=None) -> int:
     plot_decomposition(spread_table, RESULTS_DIR / "backtest_decomposition.png")
 
     # 2. Calibration bias.
-    grid = [{"bias": b, "touch-fill": t} for t in (0.0, 1.0) for b in BIASES]
+    grid = [{"bias": b, "touch-fill": t} for t in TOUCH_FILLS for b in BIASES]
     labels = [{"bias": g["bias"], "touch_fill": g["touch-fill"]} for g in grid]
     bias_table = sweep(grid, labels, args.manifest)
     bias_table.to_csv(RESULTS_DIR / "backtest_bias.csv", index=False)
@@ -401,6 +416,34 @@ def main(argv=None) -> int:
     print(fill_table[["touch_fill", "cross_fill", "fills", "contracts_filled",
                       "pnl_per_market", "pnl_c", "spread_capture_c",
                       "markout_close_c"]].round(3).to_string(index=False))
+
+    # 4c. Market mechanics: a real queue, Kalshi's fee with its rounding, and
+    #     the collateral the position ties up.
+    grid, labels = [], []
+    for spread in (0.01, 0.02, 0.04):
+        grid.append({"spread": spread})
+        labels.append({"experiment": "queue", "spread": spread, "queue": "back (never)"})
+        for q in reversed(QUEUES_AHEAD):
+            grid.append({"spread": spread, "touch-fill": 1.0, "queue-ahead": q})
+            labels.append({"experiment": "queue", "spread": spread,
+                           "queue": f"{q:g} ahead" if q else "front (0 ahead)"})
+    for name, extra in (("no fee", {}),
+                        ("1.75% maker fee", {"maker-fee": KALSHI_MAKER_FEE}),
+                        ("1.75% maker fee, rounded up per fill",
+                         {"maker-fee": KALSHI_MAKER_FEE, "fee-round-up": 1.0})):
+        grid.append(extra)
+        labels.append({"experiment": "fee", "spread": BASE["spread"], "queue": name})
+    mechanics = sweep(grid, labels, args.manifest)
+    mechanics.to_csv(RESULTS_DIR / "backtest_mechanics.csv", index=False)
+    print("\nMechanics (queue position; fees):")
+    print(mechanics[["experiment", "spread", "queue", "contracts_filled", "pnl_per_market",
+                     "pnl_c", "pnl_c_lo", "pnl_c_hi", "fees_c"]].round(3).to_string(index=False))
+    base_row = mechanics[mechanics["queue"] == "no fee"].iloc[0]
+    print(f"\nCollateral at the baseline: peak ${base_row['peak_capital_per_market']:.2f} "
+          f"per market, {base_row['capital_dollar_days']:.0f} dollar-days in total, "
+          f"return on peak capital {base_row['return_on_peak_capital']:.1%}, "
+          f"financing at {FINANCING_RATE:.0%} a year = "
+          f"{base_row['financing_c']:.4f} cents per contract")
 
     # 5. Baseline by market family, and with Kalshi's maker fee where charged.
     baseline = run({}, args.manifest)

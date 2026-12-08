@@ -759,6 +759,80 @@ void test_flow_likelihood_matches_elastic_traders() {
                BayesianEstimator::flow_likelihood(config, Side::SELL, quote, p), 0.003);
 }
 
+void test_flow_likelihood_matches_a_custom_trader_mix() {
+    // The trader mix is configuration now; the Bayesian likelihood must
+    // follow the same numbers the agents draw from.
+    SimConfig config = bayes_config();
+    config.informed_fraction = 0.35;
+    config.value_fraction = 0.05;
+    config.noise_trade_prob = 0.60;
+    config.min_edge = 0.005;
+    config.random_seed = 9;
+    const Quote quote = make_quote(0.55, 0.59);
+    const double p = 0.58;
+    TraderAgents agents(config);
+    std::mt19937 rng(78);
+    std::normal_distribution<double> pub(0.0, config.signal_noise_pub);
+    std::normal_distribution<double> priv(0.0, config.signal_noise_priv);
+    auto clamp = [](double x) { return std::min(0.99, std::max(0.01, x)); };
+    const int draws = 400000;
+    int buys = 0, sells = 0, noise = 0;
+    for (int t = 1; t <= draws; ++t) {
+        const auto order = agents.generate_order(t, clamp(p + pub(rng)), clamp(p + priv(rng)), quote);
+        if (order.has_value()) {
+            (order->side == Side::BUY ? buys : sells) += 1;
+            noise += order->trader_type == TraderType::NOISE ? 1 : 0;
+        }
+    }
+    CHECK_NEAR(static_cast<double>(buys) / draws,
+               BayesianEstimator::flow_likelihood(config, Side::BUY, quote, p), 0.003);
+    CHECK_NEAR(static_cast<double>(sells) / draws,
+               BayesianEstimator::flow_likelihood(config, Side::SELL, quote, p), 0.003);
+    CHECK_NEAR(static_cast<double>(noise) / draws, 0.60 * 0.60, 0.003);  // 60% arrive, 60% trade
+}
+
+void test_min_edge_gates_informed_orders() {
+    SimConfig config = test_config();
+    config.informed_fraction = 1.0;
+    config.min_edge = 0.05;
+    TraderAgents strict(config);
+    config.min_edge = 0.0;
+    TraderAgents eager(config);
+    const Quote quote = make_quote(0.58, 0.62);
+    // Signal 3c above the ask: enough with no edge requirement, not with 5c.
+    CHECK(!strict.generate_order(1, 0.60, 0.65, quote).has_value());
+    const auto order = eager.generate_order(1, 0.60, 0.65, quote);
+    CHECK(order.has_value() && order->side == Side::BUY);
+}
+
+void test_tick_rounds_quotes_away_from_the_centre() {
+    SimConfig config = test_config();
+    config.base_spread = 0.03;
+    config.tick = 0.01;
+    MarketMaker mm(config);
+    const Quote quote = mm.compute_quote_at(0.604, 1);  // 0.589 / 0.619 unrounded
+    CHECK_NEAR(quote.bid, 0.58, 1e-12);
+    CHECK_NEAR(quote.ask, 0.62, 1e-12);
+    // On-grid quotes are left where they are.
+    config.base_spread = 0.04;
+    MarketMaker exact(config);
+    const Quote same = exact.compute_quote_at(0.60, 1);
+    CHECK_NEAR(same.bid, 0.58, 1e-12);
+    CHECK_NEAR(same.ask, 0.62, 1e-12);
+}
+
+void test_maker_fee_scales_with_price_variance() {
+    SimConfig config = test_config();
+    config.maker_fee_rate = 0.0175;
+    MarketMaker mm(config);
+    OrderBook book;
+    book.update_quotes(make_quote(0.48, 0.52));
+    const auto fill = book.match_order(market_order(TraderType::NOISE, Side::SELL));
+    mm.process_fill(*fill, 0.5);
+    CHECK_NEAR(mm.fees_paid(), 0.0175 * 0.48 * 0.52, 1e-15);
+    CHECK_NEAR(mm.realized_pnl(), -0.48 - 0.0175 * 0.48 * 0.52, 1e-15);
+}
+
 void test_best_quote_and_routing() {
     const std::vector<Quote> quotes{make_quote(0.50, 0.56), make_quote(0.52, 0.55)};
     const Quote inside = best_quote(quotes);
@@ -967,6 +1041,10 @@ int main() {
     test_bayes_rejects_additive_process();
     test_noise_trade_probability_elasticity();
     test_flow_likelihood_matches_elastic_traders();
+    test_flow_likelihood_matches_a_custom_trader_mix();
+    test_min_edge_gates_informed_orders();
+    test_tick_rounds_quotes_away_from_the_centre();
+    test_maker_fee_scales_with_price_variance();
     test_best_quote_and_routing();
     test_routing_splits_ties_evenly();
     test_two_mm_accounting_conserves();

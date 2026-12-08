@@ -74,7 +74,14 @@ struct BacktestConfig {
     double cooldown_s = 0.0;          // pause on a side after it is filled; taken
                                       //   size returns after max(latency, cooldown)
     double touch_fill = 0.0;          // share of touch volume we receive
+    // Contracts resting ahead of us when we join a price level at or behind
+    // the market's best. That much must trade at our price before a touch
+    // reaches us (then touch_fill of the rest does). Moving the quote, or
+    // replacing size that was taken, sends us to the back again. Improving
+    // the best price puts us first. 0 = no queue.
+    double queue_ahead = 0.0;
     double maker_fee_rate = 0.0;      // fee = rate * qty * price * (1 - price)
+    bool fee_round_up = false;        // round each fill's fee up to a cent
     double stop_before_close_s = 0.0; // pull quotes this long before close
     bool post_only = true;            // never quote through the known book
     bool cross_fill = true;           // enable CROSS fills
@@ -113,6 +120,12 @@ struct BacktestResult {
     double bought = 0.0;
     double sold = 0.0;
     double max_abs_inventory = 0.0;
+    // Collateral: the most the position could lose at settlement, which is
+    // what Kalshi holds against it (price paid for longs, 1 - price for
+    // shorts). Peak, and the integral over time in dollar-seconds up to the
+    // close. Resting orders are not included.
+    double peak_capital = 0.0;
+    double capital_seconds = 0.0;
     int fills_through = 0;
     int fills_touch = 0;
     int fills_cross = 0;

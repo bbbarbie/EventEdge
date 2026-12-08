@@ -212,7 +212,7 @@ RestingQuote make_resting_quote(const BacktestConfig& config, const BookState& k
 BacktestResult run_backtest(const BacktestConfig& config, const MarketData& market) {
     if (!(market.tick > 0.0) || config.spread < 0.0 || config.quote_size <= 0.0 ||
         config.latency_s < 0.0 || config.cooldown_s < 0.0 || config.touch_fill < 0.0 || config.touch_fill > 1.0 ||
-        config.max_inventory < 0.0 || !(config.logit_slope > 0.0) ||
+        config.max_inventory < 0.0 || config.queue_ahead < 0.0 || !(config.logit_slope > 0.0) ||
         config.brier_interval_s <= 0.0 || (market.outcome != 0 && market.outcome != 1)) {
         throw std::invalid_argument("invalid backtest configuration");
     }
@@ -239,6 +239,9 @@ BacktestResult run_backtest(const BacktestConfig& config, const MarketData& mark
     }
     result.last_reference = close_reference;
 
+    double capital = 0.0;        // collateral held against the position now
+    double capital_since = 0.0;  // when it last changed
+
     auto record_fill = [&](double ts, Side side, FillKind kind, double quantity,
                            const RestingQuote& quote, double reference,
                            double trade_price) {
@@ -255,7 +258,12 @@ BacktestResult run_backtest(const BacktestConfig& config, const MarketData& mark
         fill.reference = reference;
         fill.trade_price = trade_price;
         fill.fee = config.maker_fee_rate * quantity * fill.price * (1.0 - fill.price);
+        if (config.fee_round_up && fill.fee > 0.0) {
+            fill.fee = std::ceil(fill.fee * 100.0 - 1e-9) / 100.0;
+        }
 
+        result.capital_seconds += capital * (ts - capital_since);
+        capital_since = ts;
         result.cash -= fill.price * fill.inventory_change;
         result.inventory += fill.inventory_change;
         result.fees += fill.fee;
@@ -263,6 +271,8 @@ BacktestResult run_backtest(const BacktestConfig& config, const MarketData& mark
         (side == Side::SELL ? result.bought : result.sold) += quantity;
         result.max_abs_inventory =
             std::max(result.max_abs_inventory, std::fabs(result.inventory));
+        capital = std::max(0.0, -(result.cash + std::min(result.inventory, 0.0)));
+        result.peak_capital = std::max(result.peak_capital, capital);
         switch (kind) {
             case FillKind::THROUGH: ++result.fills_through; break;
             case FillKind::TOUCH:   ++result.fills_touch;   break;
@@ -293,6 +303,12 @@ BacktestResult run_backtest(const BacktestConfig& config, const MarketData& mark
     double ask_resting = config.quote_size;
     double bid_refill_at = -infinity;
     double ask_refill_at = -infinity;
+    // Queue position at the price level each side rests on.
+    const double no_level = std::numeric_limits<double>::quiet_NaN();
+    double bid_level = no_level;
+    double ask_level = no_level;
+    double bid_ahead = 0.0;
+    double ask_ahead = 0.0;
 
     std::size_t ti = 0;
     std::size_t qi = 0;
@@ -342,6 +358,16 @@ BacktestResult run_backtest(const BacktestConfig& config, const MarketData& mark
         }
         const double bid_offered = bid_left;
         const double ask_offered = ask_left;
+        // A quote at a new price (or one replacing size that was taken)
+        // joins the back of that level's queue, unless it improves the best.
+        if (quote.has_bid && !(std::fabs(quote.bid - bid_level) <= kPriceEps)) {
+            bid_level = quote.bid;
+            bid_ahead = quote.bid <= states[known].bid + kPriceEps ? config.queue_ahead : 0.0;
+        }
+        if (quote.has_ask && !(std::fabs(quote.ask - ask_level) <= kPriceEps)) {
+            ask_level = quote.ask;
+            ask_ahead = quote.ask >= states[known].ask - kPriceEps ? config.queue_ahead : 0.0;
+        }
 
         for (std::size_t i = trade_begin; i < ti; ++i) {
             const MarketTrade& trade = trades[i];
@@ -353,7 +379,9 @@ BacktestResult run_backtest(const BacktestConfig& config, const MarketData& mark
                 if (trade.price < quote.bid - kPriceEps) {
                     quantity = std::min(bid_left, trade.count);
                 } else if (trade.price <= quote.bid + kPriceEps && !trade.taker_buys_yes) {
-                    quantity = std::min(bid_left, config.touch_fill * trade.count);
+                    const double ahead = std::min(bid_ahead, trade.count);
+                    bid_ahead -= ahead;
+                    quantity = std::min(bid_left, config.touch_fill * (trade.count - ahead));
                     kind = FillKind::TOUCH;
                 }
                 if (quantity > 0.0) {
@@ -369,7 +397,9 @@ BacktestResult run_backtest(const BacktestConfig& config, const MarketData& mark
                 if (trade.price > quote.ask + kPriceEps) {
                     quantity = std::min(ask_left, trade.count);
                 } else if (trade.price >= quote.ask - kPriceEps && trade.taker_buys_yes) {
-                    quantity = std::min(ask_left, config.touch_fill * trade.count);
+                    const double ahead = std::min(ask_ahead, trade.count);
+                    ask_ahead -= ahead;
+                    quantity = std::min(ask_left, config.touch_fill * (trade.count - ahead));
                     kind = FillKind::TOUCH;
                 }
                 if (quantity > 0.0) {
@@ -401,14 +431,19 @@ BacktestResult run_backtest(const BacktestConfig& config, const MarketData& mark
         if (bid_left < bid_offered) {
             bid_resting -= bid_offered - bid_left;
             bid_refill_at = ts + refill_delay;
+            bid_level = no_level;
         }
         if (ask_left < ask_offered) {
             ask_resting -= ask_offered - ask_left;
             ask_refill_at = ts + refill_delay;
+            ask_level = no_level;
         }
     }
 
     result.terminal_pnl = result.cash + result.inventory * outcome - result.fees;
+    if (!result.fills.empty() && market.close_ts > capital_since) {
+        result.capital_seconds += capital * (market.close_ts - capital_since);
+    }
 
     // Calibration against the outcome on a regular clock. The estimate is
     // the one a quote placed at that moment would have used.

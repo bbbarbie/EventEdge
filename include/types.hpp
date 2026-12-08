@@ -108,6 +108,24 @@ struct SimConfig {
     double mm_logit_shift = 0.0;
     double mm_logit_slope = 1.0;
     double informed_fraction = 0.10;
+    // The rest of the trader mix (trader_agents.hpp). An arrival is informed
+    // with probability informed_fraction, a value trader with probability
+    // value_fraction, otherwise a noise trader, who trades with probability
+    // noise_trade_prob. Informed and value traders need min_edge past the
+    // quote. The defaults are the original fixed constants.
+    double value_fraction = 0.20;
+    double noise_trade_prob = 0.30;
+    double min_edge = 0.02;
+    // Market mechanics, all off by default. tick > 0 rounds quotes away from
+    // the centre onto a price grid. maker_fee_rate charges
+    // rate * quantity * price * (1 - price) per fill (Kalshi's fee shape).
+    // max_inventory > 0 is a position limit: an order that would take the
+    // market maker under study past it goes unfilled. post_only keeps that
+    // market maker's quotes from resting through a rival's (needs a rival).
+    double tick = 0.0;
+    double maker_fee_rate = 0.0;
+    int max_inventory = 0;
+    bool post_only = false;
     double inventory_aversion = 0.0;  // quote-center shift per contract of inventory
     double initial_cash = 0.0;
     int initial_inventory = 0;

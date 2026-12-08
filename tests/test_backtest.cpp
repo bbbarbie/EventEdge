@@ -363,6 +363,60 @@ void test_position_limit_and_fees() {
                r.terminal_pnl + r.fees, 1e-12);
 }
 
+void test_queue_ahead_must_trade_before_a_touch_reaches_us() {
+    BacktestConfig c = base_config();
+    c.touch_fill = 1.0;
+    c.queue_ahead = 8.0;
+    // We join the market's 0.48 bid behind 8 contracts.
+    MarketData m = base_market();
+    m.trades.push_back(trade(10.0, 0.48, 5.0, false));  // 5 of the 8 ahead trade
+    CHECK(run_backtest(c, m).fills.empty());
+    m.trades.push_back(trade(11.0, 0.48, 5.0, false));  // 3 more ahead, then 2 for us
+    BacktestResult r = run_backtest(c, m);
+    CHECK(r.fills.size() == 1);
+    CHECK_NEAR(r.fills[0].quantity, 2.0, 1e-12);
+    // Our replacement size goes to the back of the queue again.
+    m.trades.push_back(trade(12.0, 0.48, 7.0, false));
+    CHECK(run_backtest(c, m).fills.size() == 1);
+    m.trades.push_back(trade(13.0, 0.48, 4.0, false));  // 7 + 1 ahead, 3 for us
+    r = run_backtest(c, m);
+    CHECK(r.fills.size() == 2);
+    CHECK_NEAR(r.fills[1].quantity, 3.0, 1e-12);
+
+    // A quote that improves the market's best has nobody ahead of it.
+    BacktestConfig tight = c;
+    tight.spread = 0.02;  // 0.49 / 0.51 inside the 0.48 / 0.52 book
+    const BacktestResult first = run_one(tight, trade(10.0, 0.49, 5.0, false));
+    CHECK(first.fills.size() == 1);
+    CHECK_NEAR(first.fills[0].quantity, 5.0, 1e-12);
+    // Trade-through fills never wait in a queue.
+    CHECK(run_one(c, trade(10.0, 0.45, 5.0, false)).fills.size() == 1);
+}
+
+void test_capital_and_rounded_fees() {
+    MarketData m = base_market(1);
+    m.trades.push_back(trade(100.0, 0.45, 10.0, false));  // long 10 at 0.48
+    m.trades.push_back(trade(600.0, 0.90, 10.0, true));   // sell 10: flat
+    BacktestConfig c = base_config();
+    c.maker_fee_rate = 0.0175;
+    c.fee_round_up = true;
+    const BacktestResult r = run_backtest(c, m);
+    CHECK(r.fills.size() == 2);
+    CHECK_NEAR(r.inventory, 0.0, 1e-12);
+    CHECK_NEAR(r.peak_capital, 4.8, 1e-12);              // 10 contracts at 0.48
+    CHECK_NEAR(r.capital_seconds, 4.8 * 500.0, 1e-9);    // held from t=100 to t=600
+    // 0.0175 * 10 * 0.48 * 0.52 = 0.04368 -> 5 cents.
+    CHECK_NEAR(r.fills[0].fee, 0.05, 1e-12);
+    CHECK(r.fees >= 0.05 + 0.01 - 1e-12);
+
+    // A short ties up 1 - price per contract, held to the close.
+    MarketData s = base_market(0);
+    s.trades.push_back(trade(200.0, 0.60, 10.0, true));   // short 10 at 0.52
+    const BacktestResult shorted = run_backtest(base_config(), s);
+    CHECK_NEAR(shorted.peak_capital, 4.8, 1e-12);
+    CHECK_NEAR(shorted.capital_seconds, 4.8 * 800.0, 1e-9);
+}
+
 void test_quoting_window() {
     MarketData m = base_market();
     m.open_ts = 50.0;
@@ -457,6 +511,8 @@ int main() {
     test_brier_scores_market_and_estimate_against_outcome();
     test_quote_construction();
     test_position_limit_and_fees();
+    test_queue_ahead_must_trade_before_a_touch_reaches_us();
+    test_capital_and_rounded_fees();
     test_quoting_window();
     test_implied_book_follows_trades();
     test_invalid_configuration_is_rejected();

@@ -11,9 +11,9 @@ Each fill term splits exactly into three components:
     dI * (ptrue_t - mid_t) adverse selection  (quote mispricing vs true prob,
                                                from calibration bias and from
                                                informed traders' selective timing)
-    dI * (Y - ptrue_t)     settlement noise   (martingale term: zero mean,
-                                               pure risk from holding to
-                                               settlement)
+    dI * (Y - ptrue_t)     settlement noise   (zero mean under the martingale
+                                               process used here: pure risk
+                                               from holding to settlement)
 
 The identity is checked numerically for every run: components must sum to the
 C++ simulator's independently computed terminal_pnl.
@@ -41,13 +41,16 @@ import pandas as pd
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BINARY = REPO_ROOT / "eventedge"
-DATA_DIR = REPO_ROOT / "data" / "decomposition_sweep"
+DATA_DIR = REPO_ROOT / "data" / "decomposition_sweep_martingale"
 RESULTS_DIR = REPO_ROOT / "results"
 
 BIAS_GRID = np.round(np.arange(-0.10, 0.1001, 0.02), 3)
 INFORMED_FRACTION = 0.3
-NUM_SEEDS = 30
+NUM_SEEDS = 100   # the settlement term is one 0/1 draw per seed: it needs many
 NUM_STEPS = 2000
+# The clamped additive walk drifts near its bounds (settlement_drift_check.py),
+# which leaks into terminal P&L; the martingale process does not.
+PROB_PROCESS = "martingale"
 MAX_WORKERS = 8
 IDENTITY_TOL = 1e-6
 
@@ -64,6 +67,7 @@ def run_one(args: tuple[float, int]) -> Path:
              "--steps", str(NUM_STEPS),
              "--bias", f"{bias:.4f}",
              "--informed-fraction", f"{INFORMED_FRACTION:.4f}",
+             "--prob-process", PROB_PROCESS,
              "--log-detail", "1",
              "--out-prefix", str(prefix)],
             check=True, capture_output=True,
@@ -185,6 +189,9 @@ def main() -> int:
             "terminal_pnl", "as_INFORMED", "as_VALUE", "as_NOISE"]
     print("\nMean components by calibration bias:")
     print(stats[cols].round(2).to_string())
+    sems = decomp.groupby("calibration_bias")[cols[:4]].sem()
+    print("\nStandard errors across seeds:")
+    print(sems.round(2).to_string())
 
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     decomp.to_csv(RESULTS_DIR / "pnl_decomposition.csv", index=False)

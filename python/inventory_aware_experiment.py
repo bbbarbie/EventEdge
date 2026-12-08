@@ -8,7 +8,12 @@ channel by skewing the quote center against accumulated inventory:
     quote_center = mm_estimate - inventory_aversion * inventory
 
 This experiment reruns the calibration-bias sweep under both strategies
-(several aversion levels) and compares terminal P&L and terminal inventory.
+(several aversion levels) and compares expected P&L, the risk of terminal
+P&L, and terminal inventory. Expected P&L is the edge terms of the exact
+decomposition (`edge_pnl` = spread capture + adverse selection); terminal
+P&L adds the zero-mean but very noisy settlement of whatever inventory is
+left, and that noise is exactly what the skew is meant to remove, so its
+standard deviation is reported separately.
 
 Outputs:
     results/inventory_aware_vs_fixed.png
@@ -32,13 +37,16 @@ import pandas as pd
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BINARY = REPO_ROOT / "eventedge"
-DATA_DIR = REPO_ROOT / "data" / "inventory_sweep"
+DATA_DIR = REPO_ROOT / "data" / "inventory_sweep_martingale"
 RESULTS_DIR = REPO_ROOT / "results"
 
 BIAS_GRID = np.round(np.arange(-0.10, 0.1001, 0.02), 3)
 INFORMED_FRACTION = 0.3
 NUM_SEEDS = 30
 NUM_STEPS = 2000
+# The clamped additive walk drifts near its bounds (settlement_drift_check.py),
+# which leaks into terminal P&L; the martingale process does not.
+PROB_PROCESS = "martingale"
 MAX_WORKERS = 8
 
 # (strategy flag, inventory aversion, label, color)
@@ -63,6 +71,7 @@ def run_one(args: tuple[str, float, float, int]) -> Path:
              "--informed-fraction", f"{INFORMED_FRACTION:.4f}",
              "--mm-strategy", strategy,
              "--inventory-aversion", f"{aversion:.5f}",
+             "--prob-process", PROB_PROCESS,
              "--log-detail", "0",
              "--out-prefix", str(prefix)],
             check=True, capture_output=True,
@@ -92,29 +101,29 @@ def plot(runs: pd.DataFrame, out_path: Path) -> None:
         sub = runs[(runs["mm_strategy"] == strategy)
                    & np.isclose(runs["inventory_aversion"], aversion)]
 
-        pnl = sub.groupby("calibration_bias")["terminal_pnl"].agg(["mean", "sem"])
+        pnl = sub.groupby("calibration_bias")["edge_pnl"].agg(["mean", "sem"])
         ax1.plot(pnl.index, pnl["mean"], marker="o", color=color, label=label)
         ax1.fill_between(pnl.index,
                          pnl["mean"] - 1.96 * pnl["sem"],
                          pnl["mean"] + 1.96 * pnl["sem"],
                          color=color, alpha=0.15)
 
-        inv = sub.groupby("calibration_bias")["abs_terminal_inventory"].mean()
-        ax2.plot(inv.index, inv, marker="o", color=color, label=label)
+        risk = sub.groupby("calibration_bias")["terminal_pnl"].std()
+        ax2.plot(risk.index, risk, marker="o", color=color, label=label)
 
     ax1.axhline(0.0, color="grey", linewidth=1, linestyle="--")
     ax1.set_xlabel("Calibration bias")
-    ax1.set_ylabel("Mean terminal P&L")
-    ax1.set_title("Terminal P&L vs calibration bias by quoting strategy\n"
+    ax1.set_ylabel("Expected P&L (spread capture + adverse selection)")
+    ax1.set_title("Expected P&L vs calibration bias by quoting strategy\n"
                   f"informed fraction {INFORMED_FRACTION:.0%}, "
                   f"{NUM_SEEDS} seeds per point, 95% CI")
     ax1.legend()
     ax1.grid(alpha=0.3)
 
     ax2.set_xlabel("Calibration bias")
-    ax2.set_ylabel("Mean |terminal inventory| (contracts)")
+    ax2.set_ylabel("Std. dev. of terminal P&L across seeds")
     ax2.set_yscale("log")
-    ax2.set_title("Inventory carried into settlement (log scale)")
+    ax2.set_title("Risk: terminal P&L spread from settling open inventory (log scale)")
     ax2.legend()
     ax2.grid(alpha=0.3, which="both")
 
@@ -132,12 +141,16 @@ def main() -> int:
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     runs.to_csv(RESULTS_DIR / "inventory_aware_runs.csv", index=False)
 
-    table = (runs.assign(
-        strategy=lambda d: d["mm_strategy"] + "_k" + d["inventory_aversion"].astype(str))
-        .groupby(["strategy", "calibration_bias"])["terminal_pnl"]
-        .mean().unstack("calibration_bias"))
-    print("\nMean terminal P&L by strategy and bias:")
-    print(table.round(1).to_string())
+    labelled = runs.assign(
+        strategy=lambda d: d["mm_strategy"] + "_k" + d["inventory_aversion"].astype(str),
+        abs_inventory=lambda d: d["terminal_inventory"].abs())
+    for column, how, name in (("edge_pnl", "mean", "Expected P&L (edge terms)"),
+                              ("terminal_pnl", "std", "Std. dev. of terminal P&L"),
+                              ("abs_inventory", "mean", "Mean |terminal inventory|")):
+        table = (labelled.groupby(["strategy", "calibration_bias"])[column]
+                 .agg(how).unstack("calibration_bias"))
+        print(f"\n{name} by strategy and bias:")
+        print(table.round(1).to_string())
 
     plot(runs, RESULTS_DIR / "inventory_aware_vs_fixed.png")
     return 0

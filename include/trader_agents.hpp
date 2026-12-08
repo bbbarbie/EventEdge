@@ -5,8 +5,9 @@
 
 #include "types.hpp"
 
-// Trader population parameters, shared with the Bayesian market maker's
-// order-flow likelihood.
+// Defaults of the trader population parameters. The live values are in
+// SimConfig (value_fraction, noise_trade_prob, min_edge), shared with the
+// Bayesian market maker's order-flow likelihood.
 namespace trader_params {
 inline constexpr double kValueTraderProbability = 0.20;
 inline constexpr double kNoiseTradeProbability = 0.30;

@@ -29,7 +29,8 @@ std::string horizon_label(double seconds) {
 // Usage: eventedge_backtest --markets MANIFEST [--out-prefix PATH]
 //            [--spread X] [--bias X] [--logit-shift X] [--logit-slope X]
 //            [--inventory-aversion X] [--quote-size X] [--max-inventory X]
-//            [--latency SECONDS] [--cooldown SECONDS] [--touch-fill X] [--maker-fee X]
+//            [--latency SECONDS] [--cooldown SECONDS] [--touch-fill X]
+//            [--queue-ahead X] [--fee-round-up 0|1] [--maker-fee X]
 //            [--stop-before-close SECONDS] [--post-only 0|1] [--cross-fill 0|1]
 //            [--horizons S1,S2,...] [--log-detail 0|1]
 //
@@ -70,6 +71,10 @@ int main(int argc, char** argv) {
                 config.cooldown_s = std::stod(value);
             } else if (flag == "--touch-fill") {
                 config.touch_fill = std::stod(value);
+            } else if (flag == "--queue-ahead") {
+                config.queue_ahead = std::stod(value);
+            } else if (flag == "--fee-round-up") {
+                config.fee_round_up = std::stoi(value) != 0;
             } else if (flag == "--maker-fee") {
                 config.maker_fee_rate = std::stod(value);
             } else if (flag == "--stop-before-close") {
@@ -118,10 +123,12 @@ int main(int argc, char** argv) {
 
         summary << "ticker,event_ticker,series_ticker,outcome,open_ts,close_ts,tick,"
                    "spread,bias,logit_shift,logit_slope,inventory_aversion,quote_size,"
-                   "max_inventory,latency_s,cooldown_s,touch_fill,maker_fee_rate,"
+                   "max_inventory,latency_s,cooldown_s,touch_fill,queue_ahead,maker_fee_rate,"
+                   "fee_round_up,"
                    "stop_before_close_s,post_only,cross_fill,"
                    "market_trades,market_volume,fill_count,fills_through,fills_touch,"
                    "fills_cross,volume_filled,bought,sold,max_abs_inventory,"
+                   "peak_capital,capital_seconds,"
                    "terminal_cash,terminal_inventory,fees,terminal_pnl,spread_capture";
         for (double h : config.markout_horizons_s) {
             summary << ",markout_" << horizon_label(h) << 's';
@@ -153,14 +160,16 @@ int main(int argc, char** argv) {
                     << config.inventory_aversion << ',' << config.quote_size << ','
                     << config.max_inventory << ',' << config.latency_s << ','
                     << config.cooldown_s << ','
-                    << config.touch_fill << ',' << config.maker_fee_rate << ','
+                    << config.touch_fill << ',' << config.queue_ahead << ','
+                    << config.maker_fee_rate << ',' << (config.fee_round_up ? 1 : 0) << ','
                     << config.stop_before_close_s << ',' << (config.post_only ? 1 : 0) << ','
                     << (config.cross_fill ? 1 : 0) << ','
                     << r.market_trades << ',' << r.market_volume << ','
                     << r.fills.size() << ',' << r.fills_through << ','
                     << r.fills_touch << ',' << r.fills_cross << ','
                     << r.volume_filled << ',' << r.bought << ',' << r.sold << ','
-                    << r.max_abs_inventory << ','
+                    << r.max_abs_inventory << ',' << r.peak_capital << ','
+                    << r.capital_seconds << ','
                     << r.cash << ',' << r.inventory << ',' << r.fees << ','
                     << r.terminal_pnl << ',' << r.spread_capture;
             for (double value : r.markout) {

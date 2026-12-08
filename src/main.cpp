@@ -1,4 +1,6 @@
 #include <cstdint>
+#include <cstdlib>
+#include <algorithm>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -107,6 +109,8 @@ std::optional<std::vector<double>> read_prob_path(const std::string& file) {
 //                  [--mm-logit-shift X] [--mm-logit-slope X]
 //                  [--rival-bias X] [--rival-noise X] [--rival-spread X]
 //                  [--prob-path FILE] [--outcome yes|no|draw]
+//                  [--value-fraction X] [--noise-trade-prob X] [--min-edge X]
+//                  [--tick X] [--maker-fee X] [--max-inventory N] [--post-only 0|1]
 //
 // --prob-path replays a real probability path (python/kalshi.py) as the
 // latent truth; --steps then defaults to the path length. --outcome forces
@@ -177,6 +181,20 @@ int main(int argc, char** argv) {
         } else if (flag == "--rival-spread") {
             config.has_rival = true;
             config.rival_spread = std::stod(value);
+        } else if (flag == "--value-fraction") {
+            config.value_fraction = std::stod(value);
+        } else if (flag == "--noise-trade-prob") {
+            config.noise_trade_prob = std::stod(value);
+        } else if (flag == "--min-edge") {
+            config.min_edge = std::stod(value);
+        } else if (flag == "--tick") {
+            config.tick = std::stod(value);
+        } else if (flag == "--maker-fee") {
+            config.maker_fee_rate = std::stod(value);
+        } else if (flag == "--max-inventory") {
+            config.max_inventory = std::stoi(value);
+        } else if (flag == "--post-only") {
+            config.post_only = std::stoi(value) != 0;
         } else if (flag == "--mm-estimator") {
             if (value == "signal") {
                 config.mm_estimator = MMEstimator::SIGNAL;
@@ -246,6 +264,11 @@ int main(int argc, char** argv) {
         config.mm_noise_persistence < 0.0 || config.mm_noise_persistence >= 1.0 ||
         config.noise_elasticity < 0.0 || config.rival_spread < 0.0 ||
         !(config.mm_logit_slope > 0.0) ||
+        config.value_fraction < 0.0 || config.noise_trade_prob < 0.0 ||
+        config.noise_trade_prob > 1.0 || config.min_edge < 0.0 ||
+        config.informed_fraction + config.value_fraction > 1.0 + 1e-12 ||
+        config.tick < 0.0 || config.maker_fee_rate < 0.0 || config.max_inventory < 0 ||
+        (config.post_only && !config.has_rival) ||
         !(config.true_prob_init > 0.0 && config.true_prob_init < 1.0)) {
         std::cerr << "Invalid configuration values.\n";
         return 1;
@@ -293,6 +316,7 @@ int main(int argc, char** argv) {
         rival_config.mm_strategy = MMStrategy::FIXED_SPREAD;
         rival_config.mm_noise =
             config.rival_noise >= 0.0 ? config.rival_noise : effective_mm_noise(config);
+        rival_config.maker_fee_rate = 0.0;
         rival_config.mm_noise_df = 0.0;
         rival_config.mm_noise_persistence = 0.0;
         rival.emplace(rival_config);
@@ -341,6 +365,11 @@ int main(int argc, char** argv) {
     }
 
     int fill_count = 0;
+    int limit_rejects = 0;
+    // Sums over the fills of the market maker under study: dI * (mid - p) and
+    // dI * (p_true - p). Their difference is the adverse-selection term.
+    double spread_capture = 0.0;
+    double edge_pnl = 0.0;
     int informed_fill_count = 0;
     int value_fill_count = 0;
     int noise_fill_count = 0;
@@ -370,6 +399,14 @@ int main(int argc, char** argv) {
             const double rival_reading =
                 rival_signal->observe(p_true, rival_shock(rival_rng));
             quotes.push_back(rival->compute_quote(rival_reading, t));
+            if (config.post_only) {
+                // A resting order cannot sit at or through the rival's quote.
+                const double step = config.tick > 0.0 ? config.tick : 0.01;
+                quote.bid = std::min(quote.bid, quotes[1].ask - step);
+                quote.ask = std::max(quote.ask, quotes[1].bid + step);
+                quotes[0] = quote;
+                order_book.update_quotes(quote);
+            }
         }
         const Quote inside = best_quote(quotes);
         const double mm_error = market_maker.estimated_prob() - p_true;
@@ -385,12 +422,23 @@ int main(int argc, char** argv) {
         // 4. match and process fill
         std::optional<Side> traded_side;
         if (order.has_value()) {
-            const auto fill = match_best(*order, quotes, tie_rng);
+            auto fill = match_best(*order, quotes, tie_rng);
+            if (fill.has_value() && fill->mm_id == 0 && config.max_inventory > 0 &&
+                std::abs(market_maker.inventory() + fill->mm_inventory_change) >
+                    config.max_inventory) {
+                // Position limit: the quote on that side is not really there.
+                ++limit_rejects;
+                fill.reset();
+            }
             if (fill.has_value()) {
                 traded_side = fill->side;
                 MarketMaker& filler = fill->mm_id == 0 ? market_maker : *rival;
                 filler.process_fill(*fill, p_true);
                 if (fill->mm_id == 0) {
+                    const double change = static_cast<double>(fill->mm_inventory_change);
+                    const double mid = 0.5 * (quote.bid + quote.ask);
+                    spread_capture += change * (mid - fill->price);
+                    edge_pnl += change * (p_true - fill->price);
                     ++fill_count;
                     switch (fill->trader_type) {
                         case TraderType::INFORMED: ++informed_fill_count; break;
@@ -471,7 +519,10 @@ int main(int argc, char** argv) {
                    "mm_mean_error,mm_mse,"
                    "mm_estimator,mm_bias_belief,mm_bias_belief_sd,"
                    "noise_elasticity,has_rival,rival_bias,rival_noise,rival_spread,"
-                   "initial_prob,mm_logit_shift,mm_logit_slope\n";
+                   "initial_prob,mm_logit_shift,mm_logit_slope,"
+                   "value_fraction,noise_trade_prob,min_edge,tick,maker_fee_rate,"
+                   "max_inventory,post_only,fees,spread_capture,edge_pnl,"
+                   "rival_fill_count,limit_rejects\n";
     summary_out << config.random_seed << ',' << config.num_steps << ','
                 << config.calibration_bias << ',' << config.informed_fraction << ','
                 << config.base_spread << ',' << config.signal_noise_pub << ','
@@ -496,7 +547,13 @@ int main(int argc, char** argv) {
                 << config.rival_bias << ','
                 << (rival_signal ? rival_signal->sigma() : 0.0) << ','
                 << config.rival_spread << ',' << config.true_prob_init << ','
-                << config.mm_logit_shift << ',' << config.mm_logit_slope << '\n';
+                << config.mm_logit_shift << ',' << config.mm_logit_slope << ','
+                << config.value_fraction << ',' << config.noise_trade_prob << ','
+                << config.min_edge << ',' << config.tick << ','
+                << config.maker_fee_rate << ',' << config.max_inventory << ','
+                << (config.post_only ? 1 : 0) << ',' << market_maker.fees_paid() << ','
+                << spread_capture << ',' << edge_pnl << ','
+                << rival_fill_count << ',' << limit_rejects << '\n';
 
     // One row per market maker (the MM under study is mm_id 0).
     std::ofstream mms_out(out_prefix + "_mms.csv");

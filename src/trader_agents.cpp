@@ -7,10 +7,6 @@
 
 namespace {
 
-using trader_params::kMinEdge;
-using trader_params::kNoiseTradeProbability;
-using trader_params::kValueTraderProbability;
-
 Order make_market_order(int id, int timestep, TraderType trader_type, Side side) {
     Order order;
     order.id = id;
@@ -29,7 +25,7 @@ double noise_trade_probability(const SimConfig& config, const Quote& quote) {
     const double spread = quote.ask - quote.bid;
     const double scale = std::exp(-config.noise_elasticity *
                                   (spread - trader_params::kReferenceSpread));
-    return std::min(1.0, kNoiseTradeProbability * scale);
+    return std::min(1.0, config.noise_trade_prob * scale);
 }
 
 TraderAgents::TraderAgents(const SimConfig& config)
@@ -50,7 +46,7 @@ std::optional<Order> TraderAgents::generate_order(
         return informed_trader_order(timestep, private_signal, quote);
     }
 
-    if (draw < config_.informed_fraction + kValueTraderProbability) {
+    if (draw < config_.informed_fraction + config_.value_fraction) {
         return value_trader_order(timestep, public_signal, quote);
     }
 
@@ -75,11 +71,11 @@ std::optional<Order> TraderAgents::value_trader_order(
     double public_signal,
     const Quote& quote
 ) {
-    if (public_signal - quote.ask > kMinEdge) {
+    if (public_signal - quote.ask > config_.min_edge) {
         return make_market_order(++order_id_counter_, timestep, TraderType::VALUE, Side::BUY);
     }
 
-    if (quote.bid - public_signal > kMinEdge) {
+    if (quote.bid - public_signal > config_.min_edge) {
         return make_market_order(++order_id_counter_, timestep, TraderType::VALUE, Side::SELL);
     }
 
@@ -91,11 +87,11 @@ std::optional<Order> TraderAgents::informed_trader_order(
     double private_signal,
     const Quote& quote
 ) {
-    if (private_signal - quote.ask > kMinEdge) {
+    if (private_signal - quote.ask > config_.min_edge) {
         return make_market_order(++order_id_counter_, timestep, TraderType::INFORMED, Side::BUY);
     }
 
-    if (quote.bid - private_signal > kMinEdge) {
+    if (quote.bid - private_signal > config_.min_edge) {
         return make_market_order(++order_id_counter_, timestep, TraderType::INFORMED, Side::SELL);
     }
 
