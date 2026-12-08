@@ -833,6 +833,154 @@ void test_maker_fee_scales_with_price_variance() {
     CHECK_NEAR(mm.realized_pnl(), -0.48 - 0.0175 * 0.48 * 0.52, 1e-15);
 }
 
+// Sends an informed BUY arrival with the given edge and reports it filled.
+bool informed_buy(TraderAgents& agents, int t, double edge) {
+    const Quote quote = make_quote(0.48, 0.50);
+    const auto order = agents.generate_order(t, 0.50, 0.50 + edge, quote);
+    if (!order.has_value()) {
+        return false;
+    }
+    Fill fill;
+    fill.side = order->side;
+    fill.quantity = 1;
+    fill.trader_type = TraderType::INFORMED;
+    fill.mm_inventory_change = order->side == Side::BUY ? -1 : +1;
+    agents.record_fill(fill);
+    return true;
+}
+
+void test_informed_capacity_caps_the_position_but_allows_unwinding() {
+    SimConfig config = test_config();
+    config.informed_fraction = 1.0;
+    config.num_steps = 1000;
+    config.informed_capacity = 3;
+    TraderAgents agents(config);
+    int bought = 0;
+    for (int t = 1; t <= 10; ++t) {
+        bought += informed_buy(agents, t, 0.05) ? 1 : 0;
+    }
+    CHECK(bought == 3);
+    CHECK(agents.informed_position() == 3);
+    // A sell reduces the position, so it is allowed at the limit.
+    const auto sell = agents.generate_order(11, 0.50, 0.40, make_quote(0.48, 0.50));
+    CHECK(sell.has_value() && sell->side == Side::SELL);
+}
+
+void test_strategic_informed_takes_only_the_best_edges_when_capacity_is_scarce() {
+    SimConfig config = test_config();
+    config.informed_fraction = 1.0;
+    config.num_steps = 1000;
+    config.informed_capacity = 50;
+    config.informed_strategic = true;
+    TraderAgents agents(config);
+    // One-sided opportunities alternating between a 3c and a 9c edge: about
+    // 1000 arrivals for 50 units of capacity, so only the 9c ones qualify.
+    int small_taken = 0;
+    int large_taken = 0;
+    for (int t = 1; t <= 600; ++t) {
+        const bool large = t % 2 == 0;
+        const bool traded = informed_buy(agents, t, large ? 0.09 : 0.03);
+        (large ? large_taken : small_taken) += traded ? 1 : 0;
+    }
+    CHECK(small_taken == 0);
+    CHECK(large_taken > 10);
+    CHECK(agents.informed_position() <= 50);
+    // Capacity still to spare just before the close goes on anything with an edge.
+    TraderAgents late(config);
+    for (int t = 1; t <= 60; ++t) {
+        informed_buy(late, t, t % 2 == 0 ? 0.09 : 0.03);
+    }
+    CHECK(late.informed_position() < 30);
+    CHECK(informed_buy(late, 998, 0.03));
+}
+
+void test_strategic_informed_is_myopic_when_flow_is_two_sided() {
+    SimConfig config = test_config();
+    config.informed_fraction = 1.0;
+    config.num_steps = 1000;
+    config.informed_capacity = 5;
+    TraderAgents myopic(config);
+    config.informed_strategic = true;
+    TraderAgents strategic(config);
+    // Buys and sells alternate, so capacity is handed back as fast as it is used.
+    int differences = 0;
+    for (int t = 1; t <= 400; ++t) {
+        const double signal = t % 2 == 0 ? 0.56 : 0.42;
+        const Quote quote = make_quote(0.48, 0.50);
+        for (TraderAgents* agents : {&myopic, &strategic}) {
+            const auto order = agents->generate_order(t, 0.5, signal, quote);
+            if (order.has_value()) {
+                Fill fill;
+                fill.trader_type = TraderType::INFORMED;
+                fill.mm_inventory_change = order->side == Side::BUY ? -1 : +1;
+                agents->record_fill(fill);
+            }
+        }
+        // Compare after the warm-up in which the strategic desk only watches.
+        if (t > 60 && myopic.informed_position() != strategic.informed_position()) {
+            ++differences;
+        }
+    }
+    CHECK(differences == 0);
+}
+
+void test_gm_quote_prices_in_what_a_fill_reveals() {
+    SimConfig config = test_config();
+    config.prob_process = ProbProcess::LOGISTIC_MARTINGALE;
+    config.true_prob_init = 0.5;
+    config.informed_fraction = 0.3;
+    BayesianEstimator estimator(config, false);
+    estimator.predict();
+    estimator.observe_signal(0.5);
+    const double mean = estimator.mean();
+    const Quote zero = estimator.regret_free_quote(0.0);
+    CHECK(zero.bid < mean && mean < zero.ask);
+    // The fixed point: each quote equals the expected value given it is hit.
+    CHECK_NEAR(zero.ask, estimator.conditional_mean(Side::BUY, zero), 2e-4);
+    CHECK_NEAR(zero.bid, estimator.conditional_mean(Side::SELL, zero), 2e-4);
+    // A buy is good news about p, a sell bad news.
+    CHECK(estimator.conditional_mean(Side::BUY, zero) > mean);
+    CHECK(estimator.conditional_mean(Side::SELL, zero) < mean);
+    // A markup widens the quote by more than nothing and leaves that margin.
+    const Quote marked = estimator.regret_free_quote(0.02);
+    CHECK(marked.ask > zero.ask && marked.bid < zero.bid);
+    CHECK_NEAR(marked.ask - estimator.conditional_mean(Side::BUY, marked), 0.01, 2e-4);
+    // More informed flow means a wider zero-profit spread.
+    config.informed_fraction = 0.6;
+    BayesianEstimator crowded(config, false);
+    crowded.predict();
+    crowded.observe_signal(0.5);
+    const Quote wide = crowded.regret_free_quote(0.0);
+    CHECK(wide.ask - wide.bid > zero.ask - zero.bid);
+    // With nobody informed and nobody trading on value, there is nothing to
+    // price in and the zero-profit quote collapses onto the mean.
+    config.informed_fraction = 0.0;
+    config.value_fraction = 0.0;
+    BayesianEstimator benign(config, false);
+    benign.predict();
+    benign.observe_signal(0.5);
+    const Quote tight = benign.regret_free_quote(0.0);
+    CHECK_NEAR(tight.ask - tight.bid, 0.0, 2e-4);
+}
+
+void test_quote_bounds_apply_skew_and_tick() {
+    SimConfig config = test_config();
+    config.tick = 0.01;
+    MarketMaker mm(config);
+    const Quote quote = mm.compute_quote_bounds(0.50, 0.4875, 0.5125, 1);
+    CHECK_NEAR(quote.bid, 0.48, 1e-9);
+    CHECK_NEAR(quote.ask, 0.52, 1e-9);
+    // compute_quote_at is the same thing with a symmetric spread.
+    config.tick = 0.0;
+    config.base_spread = 0.06;
+    MarketMaker plain(config);
+    MarketMaker bounds(config);
+    const Quote a = plain.compute_quote_at(0.37, 1);
+    const Quote b = bounds.compute_quote_bounds(0.37, 0.34, 0.40, 1);
+    CHECK_NEAR(a.bid, b.bid, 1e-12);
+    CHECK_NEAR(a.ask, b.ask, 1e-12);
+}
+
 void test_best_quote_and_routing() {
     const std::vector<Quote> quotes{make_quote(0.50, 0.56), make_quote(0.52, 0.55)};
     const Quote inside = best_quote(quotes);
@@ -1045,6 +1193,11 @@ int main() {
     test_min_edge_gates_informed_orders();
     test_tick_rounds_quotes_away_from_the_centre();
     test_maker_fee_scales_with_price_variance();
+    test_informed_capacity_caps_the_position_but_allows_unwinding();
+    test_strategic_informed_takes_only_the_best_edges_when_capacity_is_scarce();
+    test_strategic_informed_is_myopic_when_flow_is_two_sided();
+    test_gm_quote_prices_in_what_a_fill_reveals();
+    test_quote_bounds_apply_skew_and_tick();
     test_best_quote_and_routing();
     test_routing_splits_ties_evenly();
     test_two_mm_accounting_conserves();

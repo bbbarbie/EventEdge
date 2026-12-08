@@ -116,6 +116,17 @@ Results 1–7 simulate the traders. [docs/backtest.md](docs/backtest.md) does no
 
 ![Flow calibration](results/flow_calibration.png)
 
+### 10. A better estimate beats a better quoting rule; a position limit beats a cleverer trader
+
+[docs/quoting_and_strategy.md](docs/quoting_and_strategy.md) replaces the two simplest behavioural assumptions.
+
+- **Glosten-Milgrom quotes** (each quote set at the contract's expected value given that it is hit) break even at zero markup, at a 0.8–1.7¢ spread. At equal volume they beat a fixed spread around the same Bayesian estimate by at most 0.5 per market. Moving from the latest signal to that estimate is worth an order of magnitude more.
+- **Neither rule survives an unknown bias**: Glosten-Milgrom plus 2¢ goes from +5.9 to −10.6 per market at a 5¢ bias. Learning the bias from order flow holds it at +5.9.
+- **Capping the informed traders' position at 50 contracts cuts their take from a 5¢ bias from 20.5 to 5.2.** The earlier cost-of-bias curves assume unlimited informed capital.
+- **A strategic informed desk that rations its limit takes 44–48% more** when the limit binds, and nothing more from a market maker that learns its bias.
+
+![Quoting rules](results/quoting_rule.png)
+
 ## Model
 
 **Latent probability.** A hidden true probability `p_true` evolves by one of two synthetic processes, or replays a real Kalshi price path (`--prob-path`, see below). The binary's default (`--prob-process additive`, kept so old runs reproduce; every experiment script now asks for the martingale): a Gaussian random walk (σ=0.01 per step) with occasional jumps (2% chance of a σ=0.05 shock), clamped to [0.01, 0.99] — simple, but the clamp induces drift near the bounds. Alternative (`--prob-process martingale`): `Δp = σ·p(1−p)·Z` with vol matched to the additive process at p=0.6 — a true martingale that stays in (0, 1) naturally (the safety clamp at 1e-6 binds only on rare boundary-hugging steps, where its P&L effect is ~1e-6). Clip counts are tracked in both cases. At the end of a run the event outcome is drawn `Y ~ Bernoulli(p_true(T))` and all open inventory settles at Y.
@@ -161,9 +172,10 @@ python3 python/bayes_learning.py            # Bayesian MM learning from order fl
 python3 python/competition.py               # elastic noise traders; a rival MM
 python3 python/real_miscalibration.py       # real-market miscalibration shapes
 python3 python/calibrate_flow.py            # fit the trader mix to real Kalshi flow (needs the backtest results)
+python3 python/quoting_and_strategy.py      # Glosten-Milgrom quotes; capacity-limited and strategic informed traders
 ```
 
-The trader mix and market mechanics are flags, all defaulting to the original model: `--value-fraction`, `--noise-trade-prob`, `--min-edge`, `--tick`, `--maker-fee` (rate on `p(1−p)`), `--max-inventory` and `--post-only` (never cross the rival's quote).
+The trader mix and market mechanics are flags, all defaulting to the original model: `--value-fraction`, `--noise-trade-prob`, `--min-edge`, `--tick`, `--maker-fee` (rate on `p(1−p)`), `--max-inventory` and `--post-only` (never cross the rival's quote). `--mm-quote gm --gm-markup X` switches a Bayesian market maker to Glosten-Milgrom quotes; `--informed-capacity N` and `--informed-strategy strategic` give the informed traders a position limit and make them ration it.
 
 Every run is fully determined by `(seed, config)`; per-component RNG streams are derived from the base seed. Sweeps run 30 or more seeds per parameter point, share seeds across parameter values, and report means with 95% CIs across seeds.
 
@@ -228,4 +240,4 @@ The historical backtest has its own list in [docs/backtest.md](docs/backtest.md)
 
 ## Extensions
 
-A live order-book recorder, so the backtest can model queue position instead of bracketing it; quoting policies that react to flow (the pause-after-fill result in docs/backtest.md); jumps in the probability process and orders that walk through quotes, which result 9 shows the simulator needs. Adverse-selection loss vs signal-quality gap; adaptive spreads (`ADAPTIVE_SPREAD` is stubbed); a learning rival; quotes set at E[p | trade] (full Glosten–Milgrom) instead of mean ± half-spread; limit orders and queue position; calibration-score vs profitability frontier across quoting policies.
+A live order-book recorder, so the backtest can model queue position instead of bracketing it; quoting policies that react to flow (the pause-after-fill result in docs/backtest.md); jumps in the probability process and orders that walk through quotes, which result 9 shows the simulator needs. Adverse-selection loss vs signal-quality gap; adaptive spreads (`ADAPTIVE_SPREAD` is stubbed); a learning rival; informed traders who size orders or hide from a learning market maker; a market maker whose flow model allows for them; limit orders and queue position; calibration-score vs profitability frontier across quoting policies.

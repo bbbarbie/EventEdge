@@ -126,6 +126,19 @@ struct SimConfig {
     double maker_fee_rate = 0.0;
     int max_inventory = 0;
     bool post_only = false;
+    // Glosten-Milgrom quoting (needs a Bayesian estimator): instead of
+    // estimate +/- half the spread, the ask is set where
+    //     ask = E[p | the next trader buys at the ask] + gm_markup / 2
+    // and the bid symmetrically, so each quote already prices in what being
+    // hit would reveal. gm_markup = 0 is the zero-expected-profit quote.
+    bool gm_quotes = false;
+    double gm_markup = 0.0;
+    // Informed-trader behaviour (trader_agents.hpp). informed_capacity > 0
+    // caps the informed traders' net position, in contracts. A strategic
+    // informed trader rations that capacity: it trades only when the edge on
+    // offer is among the best it expects to see before the market closes.
+    bool informed_strategic = false;
+    int informed_capacity = 0;
     double inventory_aversion = 0.0;  // quote-center shift per contract of inventory
     double initial_cash = 0.0;
     int initial_inventory = 0;

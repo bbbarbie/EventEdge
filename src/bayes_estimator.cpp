@@ -189,6 +189,68 @@ double BayesianEstimator::flow_likelihood(const SimConfig& config,
     return *trader_side == Side::BUY ? p_buy : p_sell;
 }
 
+double BayesianEstimator::conditional_mean(Side side, const Quote& quote) const {
+    const std::size_t n = prob_grid_.size();
+    double mass = 0.0;
+    double weighted = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+        double marginal = 0.0;
+        for (std::size_t k = 0; k < bias_grid_.size(); ++k) {
+            marginal += posterior_[k * n + i];
+        }
+        const double w = marginal * flow_likelihood(config_, side, quote, prob_grid_[i]);
+        mass += w;
+        weighted += w * prob_grid_[i];
+    }
+    return mass > 0.0 ? weighted / mass : mean();
+}
+
+Quote BayesianEstimator::regret_free_quote(double markup) const {
+    constexpr double kLow = 0.01;
+    constexpr double kHigh = 0.99;
+    constexpr int kBisections = 14;
+    const double centre = std::clamp(mean(), kLow, kHigh);
+    const double half = 0.5 * markup;
+
+    // Margin left on a fill at `price` after what the fill reveals. The other
+    // side is mirrored around the centre; it only matters to the likelihood
+    // through the spread seen by elastic noise traders.
+    const auto margin = [&](Side side, double price) {
+        Quote probe;
+        if (side == Side::BUY) {
+            probe.ask = price;
+            probe.bid = std::max(kLow, 2.0 * centre - price);
+            return price - conditional_mean(Side::BUY, probe) - half;
+        }
+        probe.bid = price;
+        probe.ask = std::min(kHigh, 2.0 * centre - price);
+        return conditional_mean(Side::SELL, probe) - price - half;
+    };
+
+    Quote quote;
+    quote.ask = kHigh;
+    if (margin(Side::BUY, kHigh) >= 0.0) {
+        double lo = centre;
+        double hi = kHigh;
+        for (int i = 0; i < kBisections; ++i) {
+            const double mid = 0.5 * (lo + hi);
+            (margin(Side::BUY, mid) >= 0.0 ? hi : lo) = mid;
+        }
+        quote.ask = hi;
+    }
+    quote.bid = kLow;
+    if (margin(Side::SELL, kLow) >= 0.0) {
+        double lo = kLow;
+        double hi = centre;
+        for (int i = 0; i < kBisections; ++i) {
+            const double mid = 0.5 * (lo + hi);
+            (margin(Side::SELL, mid) >= 0.0 ? lo : hi) = mid;
+        }
+        quote.bid = lo;
+    }
+    return quote;
+}
+
 double BayesianEstimator::mean() const {
     const std::size_t n = prob_grid_.size();
     double total = 0.0;

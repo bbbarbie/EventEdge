@@ -111,6 +111,8 @@ std::optional<std::vector<double>> read_prob_path(const std::string& file) {
 //                  [--prob-path FILE] [--outcome yes|no|draw]
 //                  [--value-fraction X] [--noise-trade-prob X] [--min-edge X]
 //                  [--tick X] [--maker-fee X] [--max-inventory N] [--post-only 0|1]
+//                  [--mm-quote spread|gm] [--gm-markup X]
+//                  [--informed-strategy myopic|strategic] [--informed-capacity N]
 //
 // --prob-path replays a real probability path (python/kalshi.py) as the
 // latent truth; --steps then defaults to the path length. --outcome forces
@@ -195,6 +197,29 @@ int main(int argc, char** argv) {
             config.max_inventory = std::stoi(value);
         } else if (flag == "--post-only") {
             config.post_only = std::stoi(value) != 0;
+        } else if (flag == "--mm-quote") {
+            if (value == "spread") {
+                config.gm_quotes = false;
+            } else if (value == "gm") {
+                config.gm_quotes = true;
+            } else {
+                std::cerr << "Unknown --mm-quote: " << value << " (spread|gm)\n";
+                return 1;
+            }
+        } else if (flag == "--gm-markup") {
+            config.gm_markup = std::stod(value);
+        } else if (flag == "--informed-strategy") {
+            if (value == "myopic") {
+                config.informed_strategic = false;
+            } else if (value == "strategic") {
+                config.informed_strategic = true;
+            } else {
+                std::cerr << "Unknown --informed-strategy: " << value
+                          << " (myopic|strategic)\n";
+                return 1;
+            }
+        } else if (flag == "--informed-capacity") {
+            config.informed_capacity = std::stoi(value);
         } else if (flag == "--mm-estimator") {
             if (value == "signal") {
                 config.mm_estimator = MMEstimator::SIGNAL;
@@ -269,6 +294,9 @@ int main(int argc, char** argv) {
         config.informed_fraction + config.value_fraction > 1.0 + 1e-12 ||
         config.tick < 0.0 || config.maker_fee_rate < 0.0 || config.max_inventory < 0 ||
         (config.post_only && !config.has_rival) ||
+        config.gm_markup < 0.0 || config.informed_capacity < 0 ||
+        (config.gm_quotes && config.mm_estimator == MMEstimator::SIGNAL) ||
+        (config.informed_strategic && config.informed_capacity == 0) ||
         !(config.true_prob_init > 0.0 && config.true_prob_init < 1.0)) {
         std::cerr << "Invalid configuration values.\n";
         return 1;
@@ -373,6 +401,11 @@ int main(int argc, char** argv) {
     int informed_fill_count = 0;
     int value_fill_count = 0;
     int noise_fill_count = 0;
+    double quoted_spread_sum = 0.0;
+    // What the informed traders made, against every market maker, marked at
+    // the latent probability when they traded.
+    double informed_profit = 0.0;
+    int informed_trade_count = 0;
     double mm_error_sum = 0.0;
     double mm_squared_error_sum = 0.0;
 
@@ -389,7 +422,13 @@ int main(int argc, char** argv) {
             // The MM sees signal + the bias it does not know it has.
             bayes->predict();
             bayes->observe_signal(mm_signal + config.calibration_bias);
-            quote = market_maker.compute_quote_at(bayes->mean(), t);
+            if (config.gm_quotes) {
+                const Quote priced = bayes->regret_free_quote(config.gm_markup);
+                quote = market_maker.compute_quote_bounds(
+                    bayes->mean(), priced.bid, priced.ask, t);
+            } else {
+                quote = market_maker.compute_quote_at(bayes->mean(), t);
+            }
         } else {
             quote = market_maker.compute_quote(mm_signal, t);
         }
@@ -412,6 +451,7 @@ int main(int argc, char** argv) {
         const double mm_error = market_maker.estimated_prob() - p_true;
         mm_error_sum += mm_error;
         mm_squared_error_sum += mm_error * mm_error;
+        quoted_spread_sum += quote.ask - quote.bid;
 
         // 3. arriving trader observes its own (independent) signal
         const double trader_public_signal = prob_process.public_signal();
@@ -434,6 +474,12 @@ int main(int argc, char** argv) {
                 traded_side = fill->side;
                 MarketMaker& filler = fill->mm_id == 0 ? market_maker : *rival;
                 filler.process_fill(*fill, p_true);
+                trader_agents.record_fill(*fill);
+                if (fill->trader_type == TraderType::INFORMED) {
+                    informed_profit -= static_cast<double>(fill->mm_inventory_change) *
+                                       (p_true - fill->price);
+                    ++informed_trade_count;
+                }
                 if (fill->mm_id == 0) {
                     const double change = static_cast<double>(fill->mm_inventory_change);
                     const double mid = 0.5 * (quote.bid + quote.ask);
@@ -522,7 +568,10 @@ int main(int argc, char** argv) {
                    "initial_prob,mm_logit_shift,mm_logit_slope,"
                    "value_fraction,noise_trade_prob,min_edge,tick,maker_fee_rate,"
                    "max_inventory,post_only,fees,spread_capture,edge_pnl,"
-                   "rival_fill_count,limit_rejects\n";
+                   "rival_fill_count,limit_rejects,"
+                   "mm_quote,gm_markup,mean_quoted_spread,"
+                   "informed_strategy,informed_capacity,informed_trade_count,"
+                   "informed_profit,informed_position\n";
     summary_out << config.random_seed << ',' << config.num_steps << ','
                 << config.calibration_bias << ',' << config.informed_fraction << ','
                 << config.base_spread << ',' << config.signal_noise_pub << ','
@@ -553,7 +602,12 @@ int main(int argc, char** argv) {
                 << config.maker_fee_rate << ',' << config.max_inventory << ','
                 << (config.post_only ? 1 : 0) << ',' << market_maker.fees_paid() << ','
                 << spread_capture << ',' << edge_pnl << ','
-                << rival_fill_count << ',' << limit_rejects << '\n';
+                << rival_fill_count << ',' << limit_rejects << ','
+                << (config.gm_quotes ? "gm" : "spread") << ',' << config.gm_markup << ','
+                << quoted_spread_sum / config.num_steps << ','
+                << (config.informed_strategic ? "strategic" : "myopic") << ','
+                << config.informed_capacity << ',' << informed_trade_count << ','
+                << informed_profit << ',' << trader_agents.informed_position() << '\n';
 
     // One row per market maker (the MM under study is mm_id 0).
     std::ofstream mms_out(out_prefix + "_mms.csv");

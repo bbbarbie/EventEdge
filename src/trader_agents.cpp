@@ -2,6 +2,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <limits>
+#include <vector>
 #include <optional>
 #include <random>
 
@@ -87,13 +90,107 @@ std::optional<Order> TraderAgents::informed_trader_order(
     double private_signal,
     const Quote& quote
 ) {
-    if (private_signal - quote.ask > config_.min_edge) {
-        return make_market_order(++order_id_counter_, timestep, TraderType::INFORMED, Side::BUY);
+    const double buy_edge = private_signal - quote.ask;
+    const double sell_edge = quote.bid - private_signal;
+    const bool rationing = config_.informed_strategic && config_.informed_capacity > 0;
+
+    std::optional<Side> side;
+    double edge = 0.0;
+    if (buy_edge > config_.min_edge) {
+        side = Side::BUY;
+        edge = buy_edge;
+    } else if (sell_edge > config_.min_edge) {
+        side = Side::SELL;
+        edge = sell_edge;
+    }
+    if (!side.has_value()) {
+        if (rationing) {
+            remember_opportunity(Side::BUY, 0.0);  // an arrival with nothing to do
+        }
+        return std::nullopt;
     }
 
-    if (quote.bid - private_signal > config_.min_edge) {
-        return make_market_order(++order_id_counter_, timestep, TraderType::INFORMED, Side::SELL);
+    if (config_.informed_capacity > 0) {
+        const bool adds = *side == Side::BUY ? informed_position_ >= 0
+                                             : informed_position_ <= 0;
+        if (adds) {
+            if (std::abs(informed_position_) >= config_.informed_capacity) {
+                return std::nullopt;
+            }
+            // The threshold uses only opportunities seen before this one.
+            if (rationing && edge < reservation_edge(timestep, *side)) {
+                remember_opportunity(*side, edge);
+                return std::nullopt;
+            }
+        }
     }
+    if (rationing) {
+        remember_opportunity(*side, edge);
+    }
+    return make_market_order(++order_id_counter_, timestep, TraderType::INFORMED, *side);
+}
 
-    return std::nullopt;
+void TraderAgents::record_fill(const Fill& fill) {
+    if (fill.trader_type == TraderType::INFORMED) {
+        informed_position_ -= fill.mm_inventory_change;
+    }
+}
+
+int TraderAgents::informed_position() const {
+    return informed_position_;
+}
+
+void TraderAgents::remember_opportunity(Side side, double edge) {
+    const double signed_edge = side == Side::BUY ? edge : -edge;
+    if (edge_history_.size() < kEdgeWindow) {
+        edge_history_.push_back(signed_edge);
+    } else {
+        edge_history_[edge_next_] = signed_edge;
+        edge_next_ = (edge_next_ + 1) % kEdgeWindow;
+    }
+}
+
+double TraderAgents::reservation_edge(int timestep, Side side) const {
+    const double free_capacity =
+        config_.informed_capacity - std::abs(informed_position_);
+    const double arrivals_left =
+        config_.informed_fraction * std::max(0, config_.num_steps - timestep + 1);
+    if (free_capacity >= arrivals_left) {
+        return config_.min_edge;  // capacity cannot run out: take everything
+    }
+    if (edge_history_.size() < kMinEdgeHistory) {
+        // Not enough seen to know what a good price is: watch, do not add.
+        return std::numeric_limits<double>::infinity();
+    }
+    // Recent opportunities that would add to the position on this side, and
+    // the number on the other side, which hand capacity back.
+    std::vector<double> adding;
+    double freeing = 0.0;
+    for (double signed_edge : edge_history_) {
+        if (signed_edge == 0.0) {
+            continue;
+        }
+        if ((signed_edge > 0.0) == (side == Side::BUY)) {
+            adding.push_back(std::abs(signed_edge));
+        } else {
+            freeing += 1.0;
+        }
+    }
+    if (adding.empty()) {
+        return config_.min_edge;
+    }
+    // Taking a share x of the adding opportunities moves the position by
+    // (x * adding - freeing) per `history` arrivals. Choose x so that the
+    // free capacity lasts exactly until the close.
+    const double history = static_cast<double>(edge_history_.size());
+    const double accept =
+        (free_capacity * history / arrivals_left + freeing) /
+        static_cast<double>(adding.size());
+    if (accept >= 1.0) {
+        return config_.min_edge;  // two-sided flow: capacity is not scarce
+    }
+    std::sort(adding.begin(), adding.end());
+    const double rank = (1.0 - accept) * static_cast<double>(adding.size() - 1);
+    const std::size_t index = static_cast<std::size_t>(std::ceil(rank - 1e-12));
+    return std::max(config_.min_edge, adding[std::min(index, adding.size() - 1)]);
 }
