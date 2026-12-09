@@ -36,7 +36,7 @@ Own estimate only, edge P&L per market:
 
 The break-even sits just under the market's own accuracy. An estimate as good as the crowd's consensus (about 3¢) is not enough, because the informed traders are better than both and take the difference.
 
-Even a bad independent estimate beats following the market at tight spreads (6¢ error: −27 against −23 at 2¢ is the exception; at 1¢ it is −30.5 against −35). The follower's problem is not only inaccuracy: its errors are the crowd's errors, so it is wrong at exactly the moments the informed traders are sweeping the book.
+An independent estimate somewhat *worse* than the market's (4¢ against 2.8¢) still loses less than following the market at every spread. A plausible reason is that the follower's errors are the crowd's errors, so it is wrong at exactly the moments informed traders are sweeping the book; this was not isolated. The advantage is gone by a 6¢ error, which beats the follower only at a 1¢ spread.
 
 ## 2. Should it listen to the market?
 
