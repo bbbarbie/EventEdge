@@ -1,0 +1,13 @@
+parameter,assumed,calibrated,lower_bound,upper_bound
+informed_fraction,0.3,0.6010172009354944,0.02,0.9
+value_fraction,0.2,0.3668277619932568,0.0,0.5
+min_edge,0.02,0.0,0.0,0.03
+informed_contracts_per_cent,1.0,3.029635371241216,0.0,5.0
+news_count,6.0,4.3388151351157696,0.0,40.0
+news_share,0.5,0.9,0.0,0.9
+mm_latency_steps,2.0,0.01685695610642024,0.0,10.0
+crowd_makers,6.0,3.3330181879214096,2.0,16.0
+crowd_noise,0.03,0.038830507491450596,0.002,0.08
+crowd_persistence,0.9,0.98,0.0,0.98
+crowd_spread,0.04,0.04628856828977475,0.01,0.1
+crowd_latency_steps,4.0,3.070687710796264,0.0,10.0

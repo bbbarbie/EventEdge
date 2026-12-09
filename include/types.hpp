@@ -50,7 +50,9 @@ enum class MMEstimator {
     SIGNAL,        // latest signal + bias, no memory (the original model)
     BAYES_FILTER,  // posterior mean of p from all signals and all order flow,
                    // believing its own bias is zero (bayes_estimator.hpp)
-    BAYES_LEARN    // as BAYES_FILTER, but also learns its own bias
+    BAYES_LEARN,   // as BAYES_FILTER, but also learns its own bias
+    MARKET         // no view of its own: the mid of the crowd's book
+                   // (crowd.hpp) as of mm_latency steps ago, plus the bias
 };
 
 struct Order {
@@ -186,5 +188,15 @@ struct SimConfig {
     double rival_bias = 0.0;
     double rival_noise = -1.0;
     double rival_spread = 0.04;
+    // A crowd of other liquidity providers in place of the single rival
+    // (crowd.hpp): crowd_makers resting quotes, each around its own stale and
+    // persistently wrong estimate. Orders take the best price first and walk
+    // up the book while the trader still has an edge.
+    int crowd_makers = 0;
+    double crowd_noise = 0.03;        // sd of each maker's estimate error
+    double crowd_persistence = 0.9;   // AR(1) coefficient of that error
+    double crowd_spread = 0.04;       // typical quoted spread; varies by maker
+    int crowd_latency = 0;            // makers lag by 0..crowd_latency steps
+    int crowd_size = 0;               // contracts per quote; 0 = quote_size
     ProbProcess prob_process = ProbProcess::CLAMPED_ADDITIVE;
 };

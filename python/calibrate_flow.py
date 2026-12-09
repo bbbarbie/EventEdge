@@ -93,6 +93,27 @@ EVENT_PARAMETERS = PARAMETERS + [
 EVENT_FIXED = ["--prob-process", "event", "--initial-prob", "0.5", "--rival-bias", "0",
                "--tick", "0.01", "--post-only", "1", "--max-inventory", "100",
                "--quote-size", "10", "--steps", str(NUM_STEPS), "--log-detail", "0"]
+# --process book: the event process again, but the single rival is replaced
+# by a crowd of fallible resting orders, and the market maker follows the
+# crowd's mid exactly as the backtest's follows the market (docs/crowd_book.md).
+BOOK_PARAMETERS = [
+    ("informed_fraction", "--informed-fraction", 0.02, 0.90, 0.30),
+    ("value_fraction", "--value-fraction", 0.00, 0.50, 0.20),
+    ("min_edge", "--min-edge", 0.000, 0.030, 0.020),
+    ("informed_contracts_per_cent", "--informed-size-edge", 0.0, 5.0, 1.0),
+    ("news_count", "--event-news-count", 0.0, 40.0, 6.0),
+    ("news_share", "--event-news-share", 0.0, 0.9, 0.5),
+    ("mm_latency_steps", "--mm-latency", 0.0, 10.0, 2.0),
+    ("crowd_makers", "--crowd-makers", 2.0, 16.0, 6.0),
+    ("crowd_noise", "--crowd-noise", 0.002, 0.080, 0.030),
+    ("crowd_persistence", "--crowd-persistence", 0.0, 0.98, 0.90),
+    ("crowd_spread", "--crowd-spread", 0.010, 0.100, 0.040),
+    ("crowd_latency_steps", "--crowd-latency", 0.0, 10.0, 4.0),
+]
+BOOK_FIXED = ["--prob-process", "event", "--initial-prob", "0.5", "--mm-estimator", "market",
+              "--tick", "0.01", "--post-only", "1", "--max-inventory", "100",
+              "--quote-size", "10", "--steps", str(NUM_STEPS), "--log-detail", "0"]
+INTEGER_PARAMETERS = {"mm_latency_steps", "crowd_latency_steps", "crowd_makers"}
 SUFFIX = ""
 
 BLUE, ORANGE, INK, MUTED, GRID = "#257de0", "#f47230", "#191919", "#666666", "#e3e3e3"
@@ -105,7 +126,7 @@ def run_sim(flags: list[str], seed: int) -> dict:
                         *flags], check=True, capture_output=True)
         row = pd.read_csv(f"{prefix}_summary.csv").iloc[0]
     return {"fills": float(row["contracts_filled"]), "edge": float(row["edge_pnl"]),
-            "rival_fills": float(row["rival_fill_count"]),
+            "rival_fills": float(row["rival_fill_count"]) + float(row["crowd_contracts"]),
             "informed_fills": float(row["informed_contracts"])}
 
 
@@ -128,7 +149,7 @@ def param_flags(theta: np.ndarray) -> list[str]:
         if name == "informed_contracts_per_cent":
             # The simulator takes the edge per contract; 0 means one contract.
             value = 0.01 / value if value > 0.05 else 0.0
-        if name == "mm_latency_steps":
+        if name in INTEGER_PARAMETERS:
             flags += [flag, str(int(round(value)))]
         else:
             flags += [flag, f"{value:.6f}"]
@@ -332,12 +353,14 @@ def plot(fit_table: pd.DataFrame, bias_table: pd.DataFrame, out: Path) -> None:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--process", choices=["martingale", "event"], default="martingale",
+    parser.add_argument("--process", choices=["martingale", "event", "book"], default="martingale",
                         help="latent process to calibrate (event adds news, latency, sizing)")
     args = parser.parse_args(argv)
     global PARAMETERS, FIXED, SUFFIX
     if args.process == "event":
         PARAMETERS, FIXED, SUFFIX = EVENT_PARAMETERS, EVENT_FIXED, "_event"
+    if args.process == "book":
+        PARAMETERS, FIXED, SUFFIX = BOOK_PARAMETERS, BOOK_FIXED, "_book"
     if not BINARY.exists():
         print(f"Simulator binary missing at {BINARY}; build it first.")
         return 1

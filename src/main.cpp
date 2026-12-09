@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "bayes_estimator.hpp"
+#include "crowd.hpp"
 #include "event_probability.hpp"
 #include "market_maker.hpp"
 #include "mm_signal.hpp"
@@ -117,6 +118,9 @@ std::optional<std::vector<double>> read_prob_path(const std::string& file) {
 //                  [--event-scheduled-at X] [--event-scheduled-share X]
 //                  [--mm-latency N] [--mm-pause-window N] [--mm-cooldown N]
 //                  [--quote-size N] [--informed-size-edge X]
+//                  [--crowd-makers N] [--crowd-noise X] [--crowd-persistence X]
+//                  [--crowd-spread X] [--crowd-latency N] [--crowd-size N]
+//                  (--mm-estimator market quotes around the crowd's mid)
 //                  [--informed-strategy myopic|strategic] [--informed-capacity N]
 //
 // --prob-path replays a real probability path (python/kalshi.py) as the
@@ -202,6 +206,18 @@ int main(int argc, char** argv) {
             config.max_inventory = std::stoi(value);
         } else if (flag == "--post-only") {
             config.post_only = std::stoi(value) != 0;
+        } else if (flag == "--crowd-makers") {
+            config.crowd_makers = std::stoi(value);
+        } else if (flag == "--crowd-noise") {
+            config.crowd_noise = std::stod(value);
+        } else if (flag == "--crowd-persistence") {
+            config.crowd_persistence = std::stod(value);
+        } else if (flag == "--crowd-spread") {
+            config.crowd_spread = std::stod(value);
+        } else if (flag == "--crowd-latency") {
+            config.crowd_latency = std::stoi(value);
+        } else if (flag == "--crowd-size") {
+            config.crowd_size = std::stoi(value);
         } else if (flag == "--quote-size") {
             config.quote_size = std::stoi(value);
         } else if (flag == "--informed-size-edge") {
@@ -250,6 +266,8 @@ int main(int argc, char** argv) {
                 config.mm_estimator = MMEstimator::BAYES_FILTER;
             } else if (value == "learn") {
                 config.mm_estimator = MMEstimator::BAYES_LEARN;
+            } else if (value == "market") {
+                config.mm_estimator = MMEstimator::MARKET;
             } else {
                 std::cerr << "Unknown --mm-estimator: " << value << '\n';
                 return 1;
@@ -318,7 +336,12 @@ int main(int argc, char** argv) {
         config.noise_trade_prob > 1.0 || config.min_edge < 0.0 ||
         config.informed_fraction + config.value_fraction > 1.0 + 1e-12 ||
         config.tick < 0.0 || config.maker_fee_rate < 0.0 || config.max_inventory < 0 ||
-        (config.post_only && !config.has_rival) ||
+        (config.post_only && !config.has_rival && config.crowd_makers == 0) ||
+        config.crowd_makers < 0 || config.crowd_noise < 0.0 ||
+        config.crowd_persistence < 0.0 || config.crowd_persistence >= 1.0 ||
+        config.crowd_spread < 0.0 || config.crowd_latency < 0 || config.crowd_size < 0 ||
+        (config.crowd_makers > 0 && config.has_rival) ||
+        (config.mm_estimator == MMEstimator::MARKET && config.crowd_makers == 0) ||
         config.gm_markup < 0.0 || config.informed_capacity < 0 ||
         config.quote_size < 1 || config.informed_size_edge < 0.0 ||
         config.event_news_count < 0.0 || config.event_news_share < 0.0 ||
@@ -326,7 +349,8 @@ int main(int argc, char** argv) {
         config.event_news_share + config.event_scheduled_share > 1.0 + 1e-12 ||
         config.event_scheduled_at < 0.0 || config.event_scheduled_at > 1.0 ||
         config.mm_latency < 0 || config.mm_pause_window < 0 || config.mm_cooldown < 0 ||
-        (config.mm_latency > 0 && config.mm_estimator != MMEstimator::SIGNAL) ||
+        (config.mm_latency > 0 && (config.mm_estimator == MMEstimator::BAYES_FILTER ||
+                                   config.mm_estimator == MMEstimator::BAYES_LEARN)) ||
         (config.gm_quotes && config.mm_estimator == MMEstimator::SIGNAL) ||
         (config.informed_strategic && config.informed_capacity == 0) ||
         !(config.true_prob_init > 0.0 && config.true_prob_init < 1.0)) {
@@ -349,7 +373,13 @@ int main(int argc, char** argv) {
     MarketMaker market_maker(config);
     MMSignal mm_signal_model(config);
     std::optional<BayesianEstimator> bayes;
-    if (config.mm_estimator != MMEstimator::SIGNAL) {
+    const bool bayesian = config.mm_estimator == MMEstimator::BAYES_FILTER ||
+                          config.mm_estimator == MMEstimator::BAYES_LEARN;
+    if (bayesian && config.crowd_makers > 0) {
+        std::cerr << "A crowd needs --mm-estimator signal or market\n";
+        return 1;
+    }
+    if (bayesian) {
         if (config.prob_process != ProbProcess::LOGISTIC_MARTINGALE) {
             std::cerr << "--mm-estimator filter|learn needs --prob-process martingale\n";
             return 1;
@@ -382,6 +412,16 @@ int main(int argc, char** argv) {
         rival.emplace(rival_config);
         rival_signal.emplace(rival_config);
     }
+    std::optional<Crowd> crowd;
+    if (config.crowd_makers > 0) {
+        crowd.emplace(config);
+    }
+    long crowd_contracts = 0;
+    double crowd_edge = 0.0;          // the crowd's fills marked at the latent probability
+    double market_spread_sum = 0.0;   // the crowd's best ask minus best bid
+    double market_squared_error_sum = 0.0;
+    std::vector<double> market_mid_history{config.true_prob_init};
+    std::vector<Quote> market_history(1);  // [0] is a placeholder: no book yet
     int rival_fill_count = 0;
     int rival_informed_fill_count = 0;
 
@@ -410,7 +450,7 @@ int main(int argc, char** argv) {
         steps_out << std::setprecision(17);
         fills_out << std::setprecision(17);
         steps_out << "time_step,latent_probability,mm_estimate,bid,ask\n";
-        if (config.mm_estimator != MMEstimator::SIGNAL) {
+        if (bayesian) {
             beliefs_out.open(out_prefix + "_beliefs.csv");
             if (!beliefs_out) {
                 std::cerr << "Failed to open output files with prefix: " << out_prefix << '\n';
@@ -478,8 +518,44 @@ int main(int argc, char** argv) {
         } else {
             quote = market_maker.compute_quote(mm_signal, t);
         }
+        std::vector<Quote> crowd_quotes;
+        if (crowd) {
+            crowd_quotes = crowd->quotes(prob_history, t);
+            const Quote market = best_quote(crowd_quotes);
+            const double market_mid = 0.5 * (market.bid + market.ask);
+            market_mid_history.push_back(market_mid);
+            market_history.push_back(market);
+            market_spread_sum += market.ask - market.bid;
+            market_squared_error_sum += (market_mid - p_true) * (market_mid - p_true);
+            if (config.mm_estimator == MMEstimator::MARKET) {
+                // No view of its own: the book's mid, as old as its latency.
+                const double seen_mid = market_mid_history[static_cast<std::size_t>(
+                    std::max(0, t - config.mm_latency))];
+                quote = market_maker.compute_quote_at(
+                    seen_mid + config.calibration_bias, t);
+            }
+            if (config.post_only) {
+                // A resting order cannot sit at or through the book, as the
+                // market maker last saw it. If the book has moved since, the
+                // quote can be through today's: it is then simply the best
+                // price, and the next order to arrive takes it.
+                const Quote& seen = market_history[static_cast<std::size_t>(
+                    std::max(1, t - config.mm_latency))];
+                const double step = config.tick > 0.0 ? config.tick : 0.01;
+                quote.bid = std::min(quote.bid, seen.ask - step);
+                quote.ask = std::max(quote.ask, seen.bid + step);
+            }
+            if (config.max_inventory > 0) {
+                // Offer only what the position limit leaves room for.
+                quote.bid_size = std::clamp(
+                    config.max_inventory - market_maker.inventory(), 0, config.quote_size);
+                quote.ask_size = std::clamp(
+                    config.max_inventory + market_maker.inventory(), 0, config.quote_size);
+            }
+        }
         order_book.update_quotes(quote);
         std::vector<Quote> quotes{quote};
+        quotes.insert(quotes.end(), crowd_quotes.begin(), crowd_quotes.end());
         if (rival) {
             const double rival_reading =
                 rival_signal->observe(p_seen, rival_shock(rival_rng));
@@ -504,13 +580,22 @@ int main(int argc, char** argv) {
         if (ask_pulled) quotes[0].ask = 1.0;
         if (paused) ++paused_steps;
         if (!bid_pulled && !ask_pulled) {
-                ++quoted_steps;
+            quoted_spread_sum += quote.ask - quote.bid;
+            ++quoted_steps;
         }
-        const Quote inside = best_quote(quotes);
+        Quote inside = best_quote(quotes);
+        if (crowd) {
+            // Depth is there to be walked: the size on offer is the book's.
+            inside.bid_size = 0;
+            inside.ask_size = 0;
+            for (const Quote& level : quotes) {
+                inside.bid_size += level.bid > 0.0 ? level.bid_size : 0;
+                inside.ask_size += level.ask < 1.0 ? level.ask_size : 0;
+            }
+        }
         const double mm_error = market_maker.estimated_prob() - p_true;
         mm_error_sum += mm_error;
         mm_squared_error_sum += mm_error * mm_error;
-        quoted_spread_sum += quote.ask - quote.bid;
 
         // 3. arriving trader observes its own (independent) signal
         const double trader_public_signal = prob_process.public_signal();
@@ -521,7 +606,29 @@ int main(int argc, char** argv) {
         // 4. match and process fill
         std::optional<Side> traded_side;
         if (order.has_value()) {
-            auto fill = match_best(*order, quotes, tie_rng);
+            std::vector<Fill> fills;
+            if (crowd) {
+                // The worst price the trader accepts: informed and value
+                // traders stop where their edge runs out.
+                const bool buy = order->side == Side::BUY;
+                double limit = buy ? 1.0 : 0.0;
+                if (order->trader_type == TraderType::INFORMED) {
+                    limit = trader_private_signal + (buy ? -config.min_edge : config.min_edge);
+                } else if (order->trader_type == TraderType::VALUE) {
+                    limit = trader_public_signal + (buy ? -config.min_edge : config.min_edge);
+                }
+                fills = match_walk(*order, quotes, limit, tie_rng);
+                if (order->trader_type == TraderType::INFORMED && !fills.empty()) {
+                    ++informed_trade_count;
+                }
+                for (const Fill& f : fills) {
+                    if (f.mm_id == 0 && config.mm_cooldown > 0) {
+                        (f.side == Side::SELL ? bid_pulled_until : ask_pulled_until) =
+                            t + config.mm_cooldown;
+                    }
+                }
+            }
+            auto fill = crowd ? std::optional<Fill>() : match_best(*order, quotes, tie_rng);
             if (fill.has_value() && fill->mm_id == 0 && config.max_inventory > 0 &&
                 std::abs(market_maker.inventory() + fill->mm_inventory_change) >
                     config.max_inventory) {
@@ -539,14 +646,32 @@ int main(int argc, char** argv) {
                     t + config.mm_cooldown;
             }
             if (fill.has_value()) {
+                fills.push_back(*fill);
+            }
+            for (const Fill& filled : fills) {
+                const Fill* fill = &filled;
                 traded_side = fill->side;
+                if (crowd && fill->mm_id > 0) {
+                    // The crowd keeps no books here; only its totals matter.
+                    crowd_contracts += fill->quantity;
+                    crowd_edge += static_cast<double>(fill->mm_inventory_change) *
+                                  (p_true - fill->price);
+                    trader_agents.record_fill(*fill);
+                    if (fill->trader_type == TraderType::INFORMED) {
+                        informed_profit -= static_cast<double>(fill->mm_inventory_change) *
+                                           (p_true - fill->price);
+                    }
+                    continue;
+                }
                 MarketMaker& filler = fill->mm_id == 0 ? market_maker : *rival;
                 filler.process_fill(*fill, p_true);
                 trader_agents.record_fill(*fill);
                 if (fill->trader_type == TraderType::INFORMED) {
                     informed_profit -= static_cast<double>(fill->mm_inventory_change) *
                                        (p_true - fill->price);
-                    ++informed_trade_count;
+                    if (!crowd) {
+                        ++informed_trade_count;
+                    }
                 }
                 if (fill->mm_id == 0) {
                     const double change = static_cast<double>(fill->mm_inventory_change);
@@ -624,7 +749,8 @@ int main(int argc, char** argv) {
                                                                 : "additive";
     const char* estimator_name =
         config.mm_estimator == MMEstimator::BAYES_LEARN ? "learn"
-        : config.mm_estimator == MMEstimator::BAYES_FILTER ? "filter" : "signal";
+        : config.mm_estimator == MMEstimator::BAYES_FILTER ? "filter"
+        : config.mm_estimator == MMEstimator::MARKET ? "market" : "signal";
     const char* strategy_name =
         config.mm_strategy == MMStrategy::INVENTORY_AWARE ? "inventory" : "fixed";
     summary_out << "seed,num_steps,calibration_bias,informed_fraction,"
@@ -648,7 +774,10 @@ int main(int argc, char** argv) {
                    "event_news_count,event_news_share,event_scheduled_at,"
                    "event_scheduled_share,news_items,mm_latency,mm_pause_window,"
                    "mm_cooldown,paused_steps,pulled_rejects,"
-                   "quote_size,informed_size_edge,contracts_filled,informed_contracts\n";
+                   "quote_size,informed_size_edge,contracts_filled,informed_contracts,"
+                   "crowd_makers,crowd_noise,crowd_persistence,crowd_spread,"
+                   "crowd_latency,crowd_contracts,crowd_edge,mean_market_spread,"
+                   "market_mse\n";
     summary_out << config.random_seed << ',' << config.num_steps << ','
                 << config.calibration_bias << ',' << config.informed_fraction << ','
                 << config.base_spread << ',' << config.signal_noise_pub << ','
@@ -692,7 +821,12 @@ int main(int argc, char** argv) {
                 << config.mm_cooldown << ',' << paused_steps << ','
                 << pulled_rejects << ','
                 << config.quote_size << ',' << config.informed_size_edge << ','
-                << contracts_filled << ',' << informed_contracts << '\n';
+                << contracts_filled << ',' << informed_contracts << ','
+                << config.crowd_makers << ',' << config.crowd_noise << ','
+                << config.crowd_persistence << ',' << config.crowd_spread << ','
+                << config.crowd_latency << ',' << crowd_contracts << ','
+                << crowd_edge << ',' << market_spread_sum / config.num_steps << ','
+                << market_squared_error_sum / config.num_steps << '\n';
 
     // One row per market maker (the MM under study is mm_id 0).
     std::ofstream mms_out(out_prefix + "_mms.csv");

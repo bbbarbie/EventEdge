@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "bayes_estimator.hpp"
+#include "crowd.hpp"
 #include "event_probability.hpp"
 #include "market_maker.hpp"
 #include "mm_signal.hpp"
@@ -1082,6 +1083,85 @@ void test_informed_orders_scale_with_the_edge() {
     CHECK(one.has_value() && one->quantity == 1);
 }
 
+void test_crowd_book_is_never_crossed_and_is_fallible() {
+    SimConfig config = test_config();
+    config.crowd_makers = 8;
+    config.crowd_noise = 0.04;
+    config.crowd_persistence = 0.95;
+    config.crowd_spread = 0.03;
+    config.crowd_latency = 5;
+    config.tick = 0.01;
+    config.quote_size = 10;
+    Crowd crowd(config);
+    CHECK(crowd.size() == 8);
+    std::vector<double> history{0.5};
+    double squared_error = 0.0;
+    int two_sided = 0;
+    for (int t = 1; t <= 500; ++t) {
+        history.push_back(0.5);
+        const std::vector<Quote> quotes = crowd.quotes(history, t);
+        const Quote best = best_quote(quotes);
+        if (best.bid > 0.0 && best.ask < 1.0) {
+            CHECK(best.bid < best.ask);
+            ++two_sided;
+            const double mid = 0.5 * (best.bid + best.ask);
+            squared_error += (mid - 0.5) * (mid - 0.5);
+        }
+        for (const Quote& quote : quotes) {
+            // A matched order is gone; a live one is on the grid with size.
+            CHECK((quote.bid_size == 0) == (quote.bid == 0.0));
+            CHECK((quote.ask_size == 0) == (quote.ask == 1.0));
+        }
+    }
+    CHECK(two_sided > 400);
+    CHECK(crowd.internal_matches() > 0);   // opinions this far apart do cross
+    // The consensus is wrong, but by less than any one maker is.
+    const double rmse = std::sqrt(squared_error / two_sided);
+    CHECK(rmse > 0.002 && rmse < 0.04);
+    for (int i = 0; i < crowd.size(); ++i) {
+        CHECK(crowd.lag(i) >= 0 && crowd.lag(i) <= 5);
+        CHECK(crowd.half_spread(i) > 0.0);
+    }
+}
+
+void test_match_walk_takes_best_prices_first_and_stops_at_the_limit() {
+    std::vector<Quote> quotes;
+    for (double ask : {0.55, 0.52, 0.60}) {
+        Quote quote = make_quote(ask - 0.04, ask);
+        quote.ask_size = 4;
+        quote.bid_size = 4;
+        quotes.push_back(quote);
+    }
+    Quote pulled = make_quote(0.0, 1.0);  // nobody there
+    quotes.push_back(pulled);
+    std::mt19937 rng(1);
+    Order order = market_order(TraderType::INFORMED, Side::BUY, 10);
+    // Limit 0.56: takes 4 at 0.52, 4 at 0.55, and leaves the 0.60 alone.
+    const std::vector<Fill> fills = match_walk(order, quotes, 0.56, rng);
+    CHECK(fills.size() == 2);
+    CHECK(fills[0].mm_id == 1 && fills[0].quantity == 4);
+    CHECK_NEAR(fills[0].price, 0.52, 1e-12);
+    CHECK(fills[1].mm_id == 0 && fills[1].quantity == 4);
+    CHECK(fills[1].mm_inventory_change == -4);
+    // No limit: the remaining two come from the worst level.
+    const std::vector<Fill> all = match_walk(order, quotes, 1.0, rng);
+    CHECK(all.size() == 3 && all[2].mm_id == 2 && all[2].quantity == 2);
+    // A sell walks down the bids and respects a floor.
+    Order sell = market_order(TraderType::INFORMED, Side::SELL, 6);
+    const std::vector<Fill> sold = match_walk(sell, quotes, 0.50, rng);
+    CHECK(sold.size() == 2);
+    CHECK_NEAR(sold[0].price, 0.56, 1e-12);
+    CHECK(sold[0].mm_inventory_change == 4 && sold[1].quantity == 2);
+    // Equal prices share the flow over many orders.
+    std::vector<Quote> tied{make_quote(0.48, 0.52), make_quote(0.48, 0.52)};
+    int first = 0;
+    Order one = market_order(TraderType::NOISE, Side::BUY, 1);
+    for (int i = 0; i < 2000; ++i) {
+        first += match_walk(one, tied, 1.0, rng)[0].mm_id == 0 ? 1 : 0;
+    }
+    CHECK(first > 900 && first < 1100);
+}
+
 void test_best_quote_and_routing() {
     const std::vector<Quote> quotes{make_quote(0.50, 0.56), make_quote(0.52, 0.55)};
     const Quote inside = best_quote(quotes);
@@ -1303,6 +1383,8 @@ int main() {
     test_event_process_resolves_and_is_a_martingale();
     test_event_news_calendar_does_not_move_the_shocks();
     test_informed_orders_scale_with_the_edge();
+    test_crowd_book_is_never_crossed_and_is_fallible();
+    test_match_walk_takes_best_prices_first_and_stops_at_the_limit();
     test_best_quote_and_routing();
     test_routing_splits_ties_evenly();
     test_two_mm_accounting_conserves();

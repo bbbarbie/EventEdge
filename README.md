@@ -138,6 +138,16 @@ Results 1–7 simulate the traders. [docs/backtest.md](docs/backtest.md) does no
 
 ![Event model](results/event_model.png)
 
+### 12. With a book of fallible orders, the simulator reproduces the real cost of bias
+
+[docs/crowd_book.md](docs/crowd_book.md) replaces the single rival with a crowd of resting orders, each around its own stale and persistently wrong estimate. Orders walk the book, and the market maker follows the crowd's mid as the backtest's follows the market.
+
+- **It passes the check it was not fitted to.** A 10¢ bias costs 2.1–2.7¢ per contract in the simulator and 2.7–3.1¢ on real flow. The earlier calibrations gave 0.9¢ and nothing.
+- **Best fit of the three** (loss 13 on fresh seeds, against 21 and 63), and wider quotes now trade less and lose more per contract, as real ones do.
+- **Not a clean fit**: twelve parameters for twelve targets, an in-sample loss half the out-of-sample one, and three parameters on a bound.
+
+![Calibration with a crowd](results/flow_calibration_book.png)
+
 ## Model
 
 **Latent probability.** A hidden true probability `p_true` evolves by one of two synthetic processes, or replays a real Kalshi price path (`--prob-path`, see below). The binary's default (`--prob-process additive`, kept so old runs reproduce; every experiment script now asks for the martingale): a Gaussian random walk (σ=0.01 per step) with occasional jumps (2% chance of a σ=0.05 shock), clamped to [0.01, 0.99] — simple, but the clamp induces drift near the bounds. Alternative (`--prob-process martingale`): `Δp = σ·p(1−p)·Z` with vol matched to the additive process at p=0.6 — a true martingale that stays in (0, 1) naturally (the safety clamp at 1e-6 binds only on rare boundary-hugging steps, where its P&L effect is ~1e-6). Clip counts are tracked in both cases. At the end of a run the event outcome is drawn `Y ~ Bernoulli(p_true(T))` and all open inventory settles at Y.
@@ -183,11 +193,12 @@ python3 python/bayes_learning.py            # Bayesian MM learning from order fl
 python3 python/competition.py               # elastic noise traders; a rival MM
 python3 python/real_miscalibration.py       # real-market miscalibration shapes
 python3 python/calibrate_flow.py            # fit the trader mix to real Kalshi flow (needs the backtest results)
+python3 python/calibrate_flow.py --process book  # ... with events and a crowd of other orders
 python3 python/quoting_and_strategy.py      # Glosten-Milgrom quotes; capacity-limited and strategic informed traders
 python3 python/event_model.py               # a resolving event: news, latency, defences
 ```
 
-The trader mix and market mechanics are flags, all defaulting to the original model: `--value-fraction`, `--noise-trade-prob`, `--min-edge`, `--tick`, `--maker-fee` (rate on `p(1−p)`), `--max-inventory` and `--post-only` (never cross the rival's quote). `--mm-quote gm --gm-markup X` switches a Bayesian market maker to Glosten-Milgrom quotes; `--informed-capacity N` and `--informed-strategy strategic` give the informed traders a position limit and make them ration it. `--prob-process event` is the resolving event process (`--event-news-count`, `--event-news-share`, `--event-scheduled-at`, `--event-scheduled-share`), with `--mm-latency`, `--mm-pause-window`, `--mm-cooldown`, `--quote-size` and `--informed-size-edge`.
+The trader mix and market mechanics are flags, all defaulting to the original model: `--value-fraction`, `--noise-trade-prob`, `--min-edge`, `--tick`, `--maker-fee` (rate on `p(1−p)`), `--max-inventory` and `--post-only` (never cross the rival's quote). `--mm-quote gm --gm-markup X` switches a Bayesian market maker to Glosten-Milgrom quotes; `--informed-capacity N` and `--informed-strategy strategic` give the informed traders a position limit and make them ration it. `--prob-process event` is the resolving event process (`--event-news-count`, `--event-news-share`, `--event-scheduled-at`, `--event-scheduled-share`), with `--mm-latency`, `--mm-pause-window`, `--mm-cooldown`, `--quote-size` and `--informed-size-edge`. `--crowd-makers N` (with `--crowd-noise`, `--crowd-persistence`, `--crowd-spread`, `--crowd-latency`, `--crowd-size`) adds the book of other people's orders, and `--mm-estimator market` quotes around its mid.
 
 Every run is fully determined by `(seed, config)`; per-component RNG streams are derived from the base seed. Sweeps run 30 or more seeds per parameter point, share seeds across parameter values, and report means with 95% CIs across seeds.
 
@@ -248,8 +259,8 @@ results/          charts and aggregated CSVs (generated)
 
 ## Limitations
 
-The historical backtest has its own list in [docs/backtest.md](docs/backtest.md): chiefly that Kalshi publishes no historical order book, so queue position is an assumed parameter rather than an observation, and that replaying a tape ignores market impact. For the simulator: the matching model is one price level per market maker — no order book depth or queues, and at most one rival; order sizing and latency exist only as the options of result 11. Its order flow does not reproduce real flow at any trader mix (results 9 and 11), so its levels should not be read as forecasts. The binary's default clamped additive walk is not a martingale near its bounds; the experiments all use the martingale process, and result 5 quantifies the artifact. The settlement term is one 0/1 draw per seed, which is why experiments report the edge terms and why the drift check needs 100 seeds.
+The historical backtest has its own list in [docs/backtest.md](docs/backtest.md): chiefly that Kalshi publishes no historical order book, so queue position is an assumed parameter rather than an observation, and that replaying a tape ignores market impact. For the simulator: the matching model is one price level per market maker — no depth within a maker; order sizing, latency and the crowd book exist only as the options of results 11 and 12. Only the crowd configuration of result 12 reproduces real flow, and loosely, so the levels in results 1–7 and 10–11 should not be read as forecasts. The binary's default clamped additive walk is not a martingale near its bounds; the experiments all use the martingale process, and result 5 quantifies the artifact. The settlement term is one 0/1 draw per seed, which is why experiments report the edge terms and why the drift check needs 100 seeds.
 
 ## Extensions
 
-A live order-book recorder, so the backtest can model queue position instead of bracketing it; quoting policies that react to flow (the pause-after-fill result in docs/backtest.md); a book of fallible resting orders in place of the single rival, which result 11 shows the calibration needs; Bayesian and Glosten-Milgrom market makers on the event process. Adverse-selection loss vs signal-quality gap; adaptive spreads (`ADAPTIVE_SPREAD` is stubbed); a learning rival; informed traders who size orders or hide from a learning market maker; a market maker whose flow model allows for them; limit orders and queue position; calibration-score vs profitability frontier across quoting policies.
+A live order-book recorder, so the backtest can model queue position instead of bracketing it; quoting policies that react to flow (the pause-after-fill result in docs/backtest.md); a market maker with its own information against the calibrated crowd of result 12; a crowd that reacts to being hit; Bayesian and Glosten-Milgrom market makers on the event process. Adverse-selection loss vs signal-quality gap; adaptive spreads (`ADAPTIVE_SPREAD` is stubbed); a learning rival; informed traders who size orders or hide from a learning market maker; a market maker whose flow model allows for them; limit orders and queue position; calibration-score vs profitability frontier across quoting policies.

@@ -9,6 +9,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 add_library(eventedge_core STATIC
     src/backtest.cpp
     src/bayes_estimator.cpp
+    src/crowd.cpp
     src/event_probability.cpp
     src/market_maker.cpp
     src/mm_signal.cpp
