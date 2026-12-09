@@ -192,6 +192,10 @@ struct SimConfig {
     // (crowd.hpp): crowd_makers resting quotes, each around its own stale and
     // persistently wrong estimate. Orders take the best price first and walk
     // up the book while the trader still has an edge.
+    // With a crowd and the SIGNAL estimator: the weight the market maker puts
+    // on the crowd's mid when forming its estimate, the rest on its own
+    // signal. 0 ignores the market; 1 is the MARKET estimator.
+    double mm_market_weight = 0.0;
     int crowd_makers = 0;
     double crowd_noise = 0.03;        // sd of each maker's estimate error
     double crowd_persistence = 0.9;   // AR(1) coefficient of that error

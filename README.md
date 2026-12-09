@@ -148,6 +148,17 @@ Results 1–7 simulate the traders. [docs/backtest.md](docs/backtest.md) does no
 
 ![Calibration with a crowd](results/flow_calibration_book.png)
 
+### 13. Against the calibrated crowd, own information pays only if it beats the market's
+
+[docs/own_information.md](docs/own_information.md) gives the market maker its own estimate, the case the real-data backtest cannot construct.
+
+- **The crowd's mid is wrong by 2.8¢. An estimate wrong by 2¢ or less makes money** (+6 per market at a 4¢ spread; +16 at 2¢ with a 0.5¢ error). At 3¢ it barely breaks even; at 4¢ it loses at every spread.
+- **Following the market loses at every spread**, as on real data.
+- **Blending with the market's price helps a weak estimate and hurts a strong one.**
+- **Latency erases the edge**: a 1¢ estimate earns +11.7 when current and loses 2.6 four steps late.
+
+![Own information](results/own_information.png)
+
 ## Model
 
 **Latent probability.** A hidden true probability `p_true` evolves by one of two synthetic processes, or replays a real Kalshi price path (`--prob-path`, see below). The binary's default (`--prob-process additive`, kept so old runs reproduce; every experiment script now asks for the martingale): a Gaussian random walk (σ=0.01 per step) with occasional jumps (2% chance of a σ=0.05 shock), clamped to [0.01, 0.99] — simple, but the clamp induces drift near the bounds. Alternative (`--prob-process martingale`): `Δp = σ·p(1−p)·Z` with vol matched to the additive process at p=0.6 — a true martingale that stays in (0, 1) naturally (the safety clamp at 1e-6 binds only on rare boundary-hugging steps, where its P&L effect is ~1e-6). Clip counts are tracked in both cases. At the end of a run the event outcome is drawn `Y ~ Bernoulli(p_true(T))` and all open inventory settles at Y.
@@ -194,11 +205,12 @@ python3 python/competition.py               # elastic noise traders; a rival MM
 python3 python/real_miscalibration.py       # real-market miscalibration shapes
 python3 python/calibrate_flow.py            # fit the trader mix to real Kalshi flow (needs the backtest results)
 python3 python/calibrate_flow.py --process book  # ... with events and a crowd of other orders
+python3 python/own_information.py           # own information against the calibrated crowd
 python3 python/quoting_and_strategy.py      # Glosten-Milgrom quotes; capacity-limited and strategic informed traders
 python3 python/event_model.py               # a resolving event: news, latency, defences
 ```
 
-The trader mix and market mechanics are flags, all defaulting to the original model: `--value-fraction`, `--noise-trade-prob`, `--min-edge`, `--tick`, `--maker-fee` (rate on `p(1−p)`), `--max-inventory` and `--post-only` (never cross the rival's quote). `--mm-quote gm --gm-markup X` switches a Bayesian market maker to Glosten-Milgrom quotes; `--informed-capacity N` and `--informed-strategy strategic` give the informed traders a position limit and make them ration it. `--prob-process event` is the resolving event process (`--event-news-count`, `--event-news-share`, `--event-scheduled-at`, `--event-scheduled-share`), with `--mm-latency`, `--mm-pause-window`, `--mm-cooldown`, `--quote-size` and `--informed-size-edge`. `--crowd-makers N` (with `--crowd-noise`, `--crowd-persistence`, `--crowd-spread`, `--crowd-latency`, `--crowd-size`) adds the book of other people's orders, and `--mm-estimator market` quotes around its mid.
+The trader mix and market mechanics are flags, all defaulting to the original model: `--value-fraction`, `--noise-trade-prob`, `--min-edge`, `--tick`, `--maker-fee` (rate on `p(1−p)`), `--max-inventory` and `--post-only` (never cross the rival's quote). `--mm-quote gm --gm-markup X` switches a Bayesian market maker to Glosten-Milgrom quotes; `--informed-capacity N` and `--informed-strategy strategic` give the informed traders a position limit and make them ration it. `--prob-process event` is the resolving event process (`--event-news-count`, `--event-news-share`, `--event-scheduled-at`, `--event-scheduled-share`), with `--mm-latency`, `--mm-pause-window`, `--mm-cooldown`, `--quote-size` and `--informed-size-edge`. `--crowd-makers N` (with `--crowd-noise`, `--crowd-persistence`, `--crowd-spread`, `--crowd-latency`, `--crowd-size`) adds the book of other people's orders, and `--mm-estimator market` quotes around its mid. `--mm-market-weight w` shrinks the market maker's own signal toward that mid.
 
 Every run is fully determined by `(seed, config)`; per-component RNG streams are derived from the base seed. Sweeps run 30 or more seeds per parameter point, share seeds across parameter values, and report means with 95% CIs across seeds.
 
@@ -263,4 +275,4 @@ The historical backtest has its own list in [docs/backtest.md](docs/backtest.md)
 
 ## Extensions
 
-A live order-book recorder, so the backtest can model queue position instead of bracketing it; quoting policies that react to flow (the pause-after-fill result in docs/backtest.md); a market maker with its own information against the calibrated crowd of result 12; a crowd that reacts to being hit; Bayesian and Glosten-Milgrom market makers on the event process. Adverse-selection loss vs signal-quality gap; adaptive spreads (`ADAPTIVE_SPREAD` is stubbed); a learning rival; informed traders who size orders or hide from a learning market maker; a market maker whose flow model allows for them; limit orders and queue position; calibration-score vs profitability frontier across quoting policies.
+A live order-book recorder, so the backtest can model queue position instead of bracketing it; quoting policies that react to flow (the pause-after-fill result in docs/backtest.md); a real outside estimate (a forecast, a sportsbook line) fed to the historical backtest, to test result 13 on data; a crowd that reacts to being hit; Bayesian and Glosten-Milgrom market makers on the event process. Adverse-selection loss vs signal-quality gap; adaptive spreads (`ADAPTIVE_SPREAD` is stubbed); a learning rival; informed traders who size orders or hide from a learning market maker; a market maker whose flow model allows for them; limit orders and queue position; calibration-score vs profitability frontier across quoting policies.

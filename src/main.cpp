@@ -121,6 +121,7 @@ std::optional<std::vector<double>> read_prob_path(const std::string& file) {
 //                  [--crowd-makers N] [--crowd-noise X] [--crowd-persistence X]
 //                  [--crowd-spread X] [--crowd-latency N] [--crowd-size N]
 //                  (--mm-estimator market quotes around the crowd's mid)
+//                  [--mm-market-weight X]
 //                  [--informed-strategy myopic|strategic] [--informed-capacity N]
 //
 // --prob-path replays a real probability path (python/kalshi.py) as the
@@ -206,6 +207,8 @@ int main(int argc, char** argv) {
             config.max_inventory = std::stoi(value);
         } else if (flag == "--post-only") {
             config.post_only = std::stoi(value) != 0;
+        } else if (flag == "--mm-market-weight") {
+            config.mm_market_weight = std::stod(value);
         } else if (flag == "--crowd-makers") {
             config.crowd_makers = std::stoi(value);
         } else if (flag == "--crowd-noise") {
@@ -341,6 +344,8 @@ int main(int argc, char** argv) {
         config.crowd_persistence < 0.0 || config.crowd_persistence >= 1.0 ||
         config.crowd_spread < 0.0 || config.crowd_latency < 0 || config.crowd_size < 0 ||
         (config.crowd_makers > 0 && config.has_rival) ||
+        config.mm_market_weight < 0.0 || config.mm_market_weight > 1.0 ||
+        (config.mm_market_weight > 0.0 && config.crowd_makers == 0) ||
         (config.mm_estimator == MMEstimator::MARKET && config.crowd_makers == 0) ||
         config.gm_markup < 0.0 || config.informed_capacity < 0 ||
         config.quote_size < 1 || config.informed_size_edge < 0.0 ||
@@ -527,12 +532,17 @@ int main(int argc, char** argv) {
             market_history.push_back(market);
             market_spread_sum += market.ask - market.bid;
             market_squared_error_sum += (market_mid - p_true) * (market_mid - p_true);
+            const double seen_mid = market_mid_history[static_cast<std::size_t>(
+                std::max(0, t - config.mm_latency))];
             if (config.mm_estimator == MMEstimator::MARKET) {
                 // No view of its own: the book's mid, as old as its latency.
-                const double seen_mid = market_mid_history[static_cast<std::size_t>(
-                    std::max(0, t - config.mm_latency))];
                 quote = market_maker.compute_quote_at(
                     seen_mid + config.calibration_bias, t);
+            } else if (config.mm_market_weight > 0.0) {
+                // Its own signal, shrunk toward what the market thinks.
+                const double w = config.mm_market_weight;
+                quote = market_maker.compute_quote_at(
+                    w * seen_mid + (1.0 - w) * mm_signal + config.calibration_bias, t);
             }
             if (config.post_only) {
                 // A resting order cannot sit at or through the book, as the
@@ -777,7 +787,7 @@ int main(int argc, char** argv) {
                    "quote_size,informed_size_edge,contracts_filled,informed_contracts,"
                    "crowd_makers,crowd_noise,crowd_persistence,crowd_spread,"
                    "crowd_latency,crowd_contracts,crowd_edge,mean_market_spread,"
-                   "market_mse\n";
+                   "market_mse,mm_market_weight\n";
     summary_out << config.random_seed << ',' << config.num_steps << ','
                 << config.calibration_bias << ',' << config.informed_fraction << ','
                 << config.base_spread << ',' << config.signal_noise_pub << ','
@@ -826,7 +836,8 @@ int main(int argc, char** argv) {
                 << config.crowd_persistence << ',' << config.crowd_spread << ','
                 << config.crowd_latency << ',' << crowd_contracts << ','
                 << crowd_edge << ',' << market_spread_sum / config.num_steps << ','
-                << market_squared_error_sum / config.num_steps << '\n';
+                << market_squared_error_sum / config.num_steps << ','
+                << config.mm_market_weight << '\n';
 
     // One row per market maker (the MM under study is mm_id 0).
     std::ofstream mms_out(out_prefix + "_mms.csv");
