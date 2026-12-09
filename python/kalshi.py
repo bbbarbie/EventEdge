@@ -15,6 +15,12 @@ adds no dependency the simulator does not already have.
     python3 python/kalshi.py fetch --ticker KXBTCD-25SEP2717-T115999.99 --interval 1
     python3 python/kalshi.py fetch --ticker <ticker> --source trades --interval 60
     python3 python/kalshi.py stats
+    python3 python/kalshi.py collect --series KXHIGHNY KXNBATOTAL --days 30
+
+`collect` downloads the full trade tape (price, size, taker side), the
+1-minute top-of-book snapshots and the settlement of many settled markets,
+and writes data/kalshi_bt/manifest.csv for the historical backtest
+(`eventedge_backtest`, see include/backtest.hpp and python/kalshi_backtest.py).
 
 `fetch` writes data/kalshi/<ticker>_path.csv (time_step, timestamp,
 latent_probability) and <ticker>_meta.json (title, status, result, times),
@@ -30,6 +36,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import os
 import statistics
@@ -68,7 +75,7 @@ class KalshiError(RuntimeError):
     pass
 
 
-def _get(path: str, params: dict | None = None, *, retries: int = 4,
+def _get(path: str, params: dict | None = None, *, retries: int = 6,
          timeout: float = 30.0) -> dict:
     """GET a public endpoint with retries on 429 / 5xx (exponential backoff)."""
     query = {k: v for k, v in (params or {}).items() if v is not None}
@@ -87,12 +94,24 @@ def _get(path: str, params: dict | None = None, *, retries: int = 4,
             if not retryable or attempt == retries:
                 body = err.read().decode("utf-8", "replace")[:300]
                 raise KalshiError(f"HTTP {err.code} for {url}: {body}") from err
+            if err.code == 429:
+                # Kalshi says how long until the rate-limit budget refills.
+                delay = max(delay, _retry_after(err.headers))
         except urllib.error.URLError as err:
             if attempt == retries:
                 raise KalshiError(f"Cannot reach {url}: {err.reason}") from err
         time.sleep(delay)
         delay *= 2
     raise KalshiError(f"unreachable: {url}")  # pragma: no cover
+
+
+def _retry_after(headers) -> float:
+    for name in ("Retry-After", "x-ratelimit-reset"):
+        try:
+            return min(60.0, float(headers.get(name)))
+        except (TypeError, ValueError):
+            continue
+    return 0.0
 
 
 # --------------------------------------------------------------------------
@@ -102,8 +121,11 @@ def _get(path: str, params: dict | None = None, *, retries: int = 4,
 def list_markets(*, series_ticker: str | None = None,
                  event_ticker: str | None = None, status: str | None = None,
                  tickers: Sequence[str] | None = None, limit: int = 200,
-                 max_pages: int = 10) -> list[dict]:
-    """GET /markets, following the cursor. status: open|closed|settled|unopened."""
+                 max_pages: int = 10, min_close_ts: int | None = None,
+                 max_close_ts: int | None = None,
+                 mve_filter: str | None = None) -> list[dict]:
+    """GET /markets, following the cursor. status: open|closed|settled|unopened.
+    mve_filter="exclude" drops multivariate (combo) markets."""
     out: list[dict] = []
     cursor = None
     for _ in range(max_pages):
@@ -111,6 +133,8 @@ def list_markets(*, series_ticker: str | None = None,
             "limit": limit, "cursor": cursor, "series_ticker": series_ticker,
             "event_ticker": event_ticker, "status": status,
             "tickers": ",".join(tickers) if tickers else None,
+            "min_close_ts": min_close_ts, "max_close_ts": max_close_ts,
+            "mve_filter": mve_filter,
         })
         out.extend(page.get("markets", []))
         cursor = page.get("cursor")
@@ -126,8 +150,10 @@ def get_market(ticker: str) -> dict:
 
 def get_trades(ticker: str, *, min_ts: int | None = None,
                max_ts: int | None = None, limit: int = 1000,
-               max_pages: int = 100) -> list[dict]:
-    """GET /markets/trades for one ticker; returns trades oldest-first."""
+               max_pages: int = 100, complete: bool = False) -> list[dict]:
+    """GET /markets/trades for one ticker; returns trades oldest-first.
+    With complete=True a tape longer than max_pages raises instead of being
+    silently cut off (the API pages newest-first, so a cut drops the start)."""
     out: list[dict] = []
     cursor = None
     for _ in range(max_pages):
@@ -139,7 +165,10 @@ def get_trades(ticker: str, *, min_ts: int | None = None,
         cursor = page.get("cursor")
         if not cursor:
             break
-    out.sort(key=lambda t: parse_time(t["created_time"]))
+    else:
+        if complete:
+            raise KalshiError(f"{ticker}: more than {max_pages} pages of trades")
+    out.sort(key=lambda t: parse_time_precise(t["created_time"]))
     return out
 
 
@@ -194,6 +223,25 @@ def parse_time(value: str | int | float) -> int:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return int(parsed.timestamp())
+
+
+def parse_time_precise(value: str | int | float) -> float:
+    """As parse_time, keeping fractional seconds (trade timestamps carry
+    microseconds, and trades that share one are a single taker order)."""
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = value.strip()
+    try:
+        return float(text)
+    except ValueError:
+        pass
+    digits = ""
+    if "." in text:
+        for ch in text.split(".", 1)[1]:
+            if not ch.isdigit():
+                break
+            digits += ch
+    return parse_time(text) + (float("0." + digits[:6]) if digits else 0.0)
 
 
 def price_to_prob(value) -> float | None:
@@ -252,13 +300,81 @@ def candles_to_path(candles: Iterable[dict]) -> list[tuple[int, float]]:
     return rows
 
 
+def trade_row(trade: dict) -> tuple[float, float, float, str] | None:
+    """One API trade -> (ts, yes_price, count, taker_side), whichever of the
+    two response shapes it came in (integer cents and `count`, or
+    `*_dollars` strings and fractional `count_fp`). taker_side "yes" means
+    the taker bought YES (lifted the yes ask); "no" means the taker bought NO,
+    i.e. sold YES into the yes bid. None for a trade the backtest cannot use
+    (no price, a price of exactly 0 or 1, or no size)."""
+    price = price_to_prob(_leaf(trade, "yes_price"))
+    count = trade.get("count_fp", trade.get("count"))
+    side = (trade.get("taker_side") or "").lower()
+    if price is None or count in (None, "") or side not in ("yes", "no"):
+        return None
+    count = float(count)
+    if not (0.0 < price < 1.0) or count <= 0.0:
+        return None
+    return parse_time_precise(trade["created_time"]), price, count, side
+
+
+def trades_to_rows(trades: Iterable[dict]) -> list[tuple[float, float, float, str]]:
+    """API trades -> usable rows, oldest first. Within one timestamp (one
+    taker order walking the book) buys run up in price and sells run down."""
+    rows = [row for row in map(trade_row, trades) if row is not None]
+    rows.sort(key=lambda r: (r[0], r[3], r[1] if r[3] == "yes" else -r[1]))
+    return rows
+
+
+def candles_to_quotes(candles: Iterable[dict]) -> list[tuple[int, float, float]]:
+    """Candles -> [(end_ts, yes_bid, yes_ask)] top-of-book snapshots at each
+    period's close. A missing side is 0 (no bid) or 1 (no ask). Snapshots
+    that repeat the previous one are dropped."""
+    rows: list[tuple[int, float, float]] = []
+    for candle in sorted(candles, key=lambda c: int(c["end_period_ts"])):
+        bid = price_to_prob(_leaf(candle.get("yes_bid") or {}, "close"))
+        ask = price_to_prob(_leaf(candle.get("yes_ask") or {}, "close"))
+        if bid is None and ask is None:
+            continue
+        bid = 0.0 if bid is None else bid
+        ask = 1.0 if ask is None or ask <= 0.0 else ask
+        if bid > ask:
+            continue
+        if rows and rows[-1][1:] == (bid, ask):
+            continue
+        rows.append((int(candle["end_period_ts"]), bid, ask))
+    return rows
+
+
+def market_tick(market: dict) -> float:
+    """The price increment in the middle of the range (Kalshi markets can
+    use finer ticks near 0 and 1). Defaults to one cent."""
+    steps = []
+    for band in market.get("price_ranges") or []:
+        try:
+            lo, hi, step = float(band["start"]), float(band["end"]), float(band["step"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if lo <= 0.5 <= hi and step > 0.0:
+            steps.append(step)
+    if steps:
+        return max(steps)
+    tick = market.get("tick_size")
+    return float(tick) / 100.0 if tick else 0.01
+
+
+def market_volume(market: dict) -> float:
+    value = market.get("volume_fp", market.get("volume"))
+    return float(value) if value not in (None, "") else 0.0
+
+
 def trades_to_path(trades: Iterable[dict], interval_s: int) -> list[tuple[int, float]]:
     """Trades -> a regular grid of `interval_s` seconds, last trade carried
     forward. Every trade is a yes-price observation whatever the taker side.
     Row at grid time t holds the last trade strictly before t."""
     if interval_s <= 0:
         raise ValueError("interval_s must be positive")
-    obs = sorted((parse_time(t["created_time"]), price_to_prob(t["yes_price"]))
+    obs = sorted((parse_time(t["created_time"]), price_to_prob(_leaf(t, "yes_price")))
                  for t in trades)
     obs = [(ts, p) for ts, p in obs if p is not None]
     if not obs:
@@ -359,7 +475,7 @@ def write_meta(market: dict, ticker: str, source: str, interval_s: int,
         "open_time": market.get("open_time"),
         "close_time": market.get("close_time"),
         "expiration_time": market.get("expiration_time"),
-        "volume": market.get("volume"),
+        "volume": market_volume(market),
         "source": source,
         "interval_s": interval_s,
         "rows": n_rows,
@@ -425,6 +541,143 @@ def fetch(ticker: str, *, source: str = "candles", interval_min: int = 60,
     return path, meta
 
 
+# --------------------------------------------------------------------------
+# Backtest data: full trade tapes and top-of-book snapshots
+# --------------------------------------------------------------------------
+
+BACKTEST_DIR = REPO_ROOT / "data" / "kalshi_bt"
+MANIFEST_COLUMNS = ["ticker", "event_ticker", "series_ticker", "outcome", "open_ts",
+                    "close_ts", "tick", "trades_file", "quotes_file", "volume",
+                    "n_trades", "title"]
+
+
+def select_markets(markets: Sequence[dict], *, min_volume: float, max_volume: float,
+                   per_event: int, max_events: int) -> list[dict]:
+    """Pick the markets to backtest from one series' settled markets: a
+    yes/no result, volume inside [min_volume, max_volume], `per_event`
+    markets of each event, and the `max_events` most recently closed events.
+
+    Within an event the pick is by a hash of the ticker, i.e. arbitrary but
+    reproducible. It must not be by volume: in a ladder of strikes the
+    busiest one is the strike the outcome ended up near, so "highest volume"
+    selects markets whose price reversed late, which makes prices look
+    miscalibrated and the flow look more toxic than it was. The volume floor
+    is a liquidity filter and should stay low for the same reason."""
+    by_event: dict[str, list[dict]] = {}
+    for market in markets:
+        if market_outcome(market) is None:
+            continue
+        if not (min_volume <= market_volume(market) <= max_volume):
+            continue
+        by_event.setdefault(market.get("event_ticker") or market["ticker"], []).append(market)
+    events = sorted(by_event.items(),
+                    key=lambda kv: (max(m["close_time"] for m in kv[1]), kv[0]),
+                    reverse=True)[:max_events]
+    chosen: list[dict] = []
+    for _, group in events:
+        group.sort(key=lambda m: hashlib.sha1(m["ticker"].encode()).hexdigest())
+        chosen.extend(group[:per_event])
+    return chosen
+
+
+def write_backtest_market(market: dict, trades: Sequence[dict], candles: Sequence[dict],
+                          out_dir: Path = BACKTEST_DIR) -> dict | None:
+    """Write one market's <ticker>_trades.csv and <ticker>_quotes.csv and
+    return its manifest row, or None when it has no usable trades."""
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ticker = market["ticker"]
+    rows = trades_to_rows(trades)
+    if not rows:
+        return None
+    trades_name = f"{ticker}_trades.csv"
+    with (out_dir / trades_name).open("w", newline="") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(["ts", "yes_price", "count", "taker_side"])
+        for ts, price, count, side in rows:
+            writer.writerow([f"{ts:.6f}", f"{price:.4f}", f"{count:.2f}", side])
+    quotes = candles_to_quotes(candles)
+    quotes_name = f"{ticker}_quotes.csv"
+    with (out_dir / quotes_name).open("w", newline="") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(["ts", "yes_bid", "yes_ask"])
+        for ts, bid, ask in quotes:
+            writer.writerow([ts, f"{bid:.4f}", f"{ask:.4f}"])
+    return {
+        "ticker": ticker,
+        "event_ticker": market.get("event_ticker") or ticker,
+        "series_ticker": series_from_ticker(ticker),
+        "outcome": market_outcome(market),
+        "open_ts": parse_time(market["open_time"]),
+        "close_ts": parse_time(market["close_time"]),
+        "tick": market_tick(market),
+        "trades_file": trades_name,
+        "quotes_file": quotes_name,
+        "volume": market_volume(market),
+        "n_trades": len(rows),
+        "title": (market.get("title") or "").replace(",", ";").replace("\n", " "),
+    }
+
+
+def read_manifest(file: Path) -> list[dict]:
+    with Path(file).open() as fh:
+        return list(csv.DictReader(fh))
+
+
+def write_manifest(rows: Sequence[dict], out_dir: Path = BACKTEST_DIR) -> Path:
+    out = Path(out_dir) / "manifest.csv"
+    Path(out_dir).mkdir(parents=True, exist_ok=True)
+    with out.open("w", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=MANIFEST_COLUMNS)
+        writer.writeheader()
+        for row in sorted(rows, key=lambda r: r["ticker"]):
+            writer.writerow({k: row[k] for k in MANIFEST_COLUMNS})
+    return out
+
+
+def collect(series: Sequence[str], *, days: float = 30.0, min_volume: float = 1000.0,
+            max_volume: float = 300000.0, per_event: int = 1, max_events: int = 40,
+            max_trade_pages: int = 40, out_dir: Path = BACKTEST_DIR,
+            now: int | None = None, log=print) -> Path:
+    """Download trade tapes, 1-minute quotes and results for settled markets
+    of each series and (re)write the manifest. Markets already on disk are
+    kept, so an interrupted run can simply be repeated."""
+    out_dir = Path(out_dir)
+    now = int(time.time()) if now is None else now
+    manifest_path = out_dir / "manifest.csv"
+    rows = {r["ticker"]: r for r in read_manifest(manifest_path)} if manifest_path.exists() else {}
+    for name in series:
+        markets = list_markets(series_ticker=name, status="settled", limit=1000,
+                               max_pages=20, min_close_ts=int(now - days * 86400),
+                               max_close_ts=now, mve_filter="exclude")
+        chosen = select_markets(markets, min_volume=min_volume, max_volume=max_volume,
+                                per_event=per_event, max_events=max_events)
+        log(f"{name}: {len(markets)} settled markets, {len(chosen)} selected")
+        for market in chosen:
+            ticker = market["ticker"]
+            if ticker in rows and (out_dir / rows[ticker]["trades_file"]).exists():
+                continue
+            try:
+                trades = get_trades(ticker, max_pages=max_trade_pages, complete=True)
+                open_ts = parse_time(market["open_time"])
+                close_ts = parse_time(market["close_time"])
+                if trades:
+                    open_ts = min(open_ts, int(parse_time_precise(trades[0]["created_time"])))
+                candles = get_candlesticks(name, ticker, start_ts=open_ts - 60,
+                                           end_ts=close_ts + 60, period_interval=1)
+            except KalshiError as err:
+                log(f"  skip {ticker}: {err}")
+                continue
+            row = write_backtest_market(market, trades, candles, out_dir)
+            if row is None:
+                log(f"  skip {ticker}: no usable trades")
+                continue
+            rows[ticker] = row
+            write_manifest(list(rows.values()), out_dir)
+            log(f"  {ticker}: {row['n_trades']} trades, result {row['outcome']}")
+    return write_manifest(list(rows.values()), out_dir)
+
+
 def format_stats(stats: dict) -> str:
     if stats.get("steps", 0) < 3:
         return f"  steps={stats.get('steps', 0)} (too short for statistics)"
@@ -461,9 +714,28 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_stats = sub.add_parser("stats", help="statistics of fetched paths vs synthetic")
     p_stats.add_argument("--data-dir", type=Path, default=DATA_DIR)
 
+    p_collect = sub.add_parser(
+        "collect", help="download trade tapes and quotes for the backtest")
+    p_collect.add_argument("--series", nargs="+", required=True)
+    p_collect.add_argument("--days", type=float, default=30.0,
+                           help="markets that closed in the last N days")
+    p_collect.add_argument("--min-volume", type=float, default=1000.0,
+                           help="liquidity floor in contracts; keep it low")
+    p_collect.add_argument("--max-volume", type=float, default=300000.0)
+    p_collect.add_argument("--per-event", type=int, default=1)
+    p_collect.add_argument("--max-events", type=int, default=40)
+    p_collect.add_argument("--max-trade-pages", type=int, default=40)
+    p_collect.add_argument("--out-dir", type=Path, default=BACKTEST_DIR)
+
     args = parser.parse_args(argv)
     try:
-        if args.cmd == "list":
+        if args.cmd == "collect":
+            manifest = collect(args.series, days=args.days, min_volume=args.min_volume,
+                               max_volume=args.max_volume, per_event=args.per_event,
+                               max_events=args.max_events,
+                               max_trade_pages=args.max_trade_pages, out_dir=args.out_dir)
+            print(f"wrote {manifest} ({len(read_manifest(manifest))} markets)")
+        elif args.cmd == "list":
             markets = list_markets(series_ticker=args.series, event_ticker=args.event,
                                    status=args.status, limit=args.limit,
                                    max_pages=args.pages)

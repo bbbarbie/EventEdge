@@ -30,7 +30,13 @@ enum class ProbProcess {
     // Replay an externally supplied probability path (e.g. a Kalshi market's
     // traded price series, see python/kalshi.py). No synthetic dynamics: the
     // path is the latent truth, step t reads row t-1.
-    REPLAY
+    REPLAY,
+    // An event that resolves (event_probability.hpp): the probability is
+    // P(score ends above zero | score so far), a martingale that reaches
+    // exactly 0 or 1 at the last step. Information arrives as a steady
+    // trickle, as surprise news at random times, and at one scheduled
+    // announcement, in the proportions set by the event_* fields.
+    EVENT
 };
 
 enum class MMStrategy {
@@ -44,7 +50,9 @@ enum class MMEstimator {
     SIGNAL,        // latest signal + bias, no memory (the original model)
     BAYES_FILTER,  // posterior mean of p from all signals and all order flow,
                    // believing its own bias is zero (bayes_estimator.hpp)
-    BAYES_LEARN    // as BAYES_FILTER, but also learns its own bias
+    BAYES_LEARN,   // as BAYES_FILTER, but also learns its own bias
+    MARKET         // no view of its own: the mid of the crowd's book
+                   // (crowd.hpp) as of mm_latency steps ago, plus the bias
 };
 
 struct Order {
@@ -108,6 +116,58 @@ struct SimConfig {
     double mm_logit_shift = 0.0;
     double mm_logit_slope = 1.0;
     double informed_fraction = 0.10;
+    // The rest of the trader mix (trader_agents.hpp). An arrival is informed
+    // with probability informed_fraction, a value trader with probability
+    // value_fraction, otherwise a noise trader, who trades with probability
+    // noise_trade_prob. Informed and value traders need min_edge past the
+    // quote. The defaults are the original fixed constants.
+    double value_fraction = 0.20;
+    double noise_trade_prob = 0.30;
+    double min_edge = 0.02;
+    // Market mechanics, all off by default. tick > 0 rounds quotes away from
+    // the centre onto a price grid. maker_fee_rate charges
+    // rate * quantity * price * (1 - price) per fill (Kalshi's fee shape).
+    // max_inventory > 0 is a position limit: an order that would take the
+    // market maker under study past it goes unfilled. post_only keeps that
+    // market maker's quotes from resting through a rival's (needs a rival).
+    double tick = 0.0;
+    double maker_fee_rate = 0.0;
+    int max_inventory = 0;
+    bool post_only = false;
+    // Glosten-Milgrom quoting (needs a Bayesian estimator): instead of
+    // estimate +/- half the spread, the ask is set where
+    //     ask = E[p | the next trader buys at the ask] + gm_markup / 2
+    // and the bid symmetrically, so each quote already prices in what being
+    // hit would reveal. gm_markup = 0 is the zero-expected-profit quote.
+    bool gm_quotes = false;
+    double gm_markup = 0.0;
+    // Informed-trader behaviour (trader_agents.hpp). informed_capacity > 0
+    // caps the informed traders' net position, in contracts. A strategic
+    // informed trader rations that capacity: it trades only when the edge on
+    // offer is among the best it expects to see before the market closes.
+    // informed_size_edge > 0 lets informed traders size their orders: one
+    // contract per that much edge, at least one and at most the size quoted
+    // (quote_size). A stale quote after news is then swept, not nibbled.
+    double informed_size_edge = 0.0;
+    bool informed_strategic = false;
+    int informed_capacity = 0;
+    // The EVENT process. Shares are of the total information that resolves
+    // the event; what is left after news and the announcement trickles in
+    // evenly. event_news_count is the expected number of surprise news items
+    // (Poisson); event_scheduled_at is the announcement's time as a fraction
+    // of the market's life.
+    double event_news_count = 0.0;
+    double event_news_share = 0.0;
+    double event_scheduled_at = 0.5;
+    double event_scheduled_share = 0.0;
+    // How the market makers cope with news. mm_latency: their signals
+    // describe the probability that many steps ago (traders see the present).
+    // mm_pause_window: the market maker under study posts no quotes within
+    // that many steps of the scheduled announcement. mm_cooldown: after a
+    // fill it pulls the side that was hit for that many steps.
+    int mm_latency = 0;
+    int mm_pause_window = 0;
+    int mm_cooldown = 0;
     double inventory_aversion = 0.0;  // quote-center shift per contract of inventory
     double initial_cash = 0.0;
     int initial_inventory = 0;
@@ -128,5 +188,19 @@ struct SimConfig {
     double rival_bias = 0.0;
     double rival_noise = -1.0;
     double rival_spread = 0.04;
+    // A crowd of other liquidity providers in place of the single rival
+    // (crowd.hpp): crowd_makers resting quotes, each around its own stale and
+    // persistently wrong estimate. Orders take the best price first and walk
+    // up the book while the trader still has an edge.
+    // With a crowd and the SIGNAL estimator: the weight the market maker puts
+    // on the crowd's mid when forming its estimate, the rest on its own
+    // signal. 0 ignores the market; 1 is the MARKET estimator.
+    double mm_market_weight = 0.0;
+    int crowd_makers = 0;
+    double crowd_noise = 0.03;        // sd of each maker's estimate error
+    double crowd_persistence = 0.9;   // AR(1) coefficient of that error
+    double crowd_spread = 0.04;       // typical quoted spread; varies by maker
+    int crowd_latency = 0;            // makers lag by 0..crowd_latency steps
+    int crowd_size = 0;               // contracts per quote; 0 = quote_size
     ProbProcess prob_process = ProbProcess::CLAMPED_ADDITIVE;
 };

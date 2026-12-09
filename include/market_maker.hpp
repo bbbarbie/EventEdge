@@ -11,6 +11,9 @@ public:
     // Quote around an estimate the caller has already formed (for example a
     // Bayesian posterior mean that already absorbed the biased signal).
     Quote compute_quote_at(double estimate, int timestamp);
+    // Post a bid and ask the caller has already priced (Glosten-Milgrom),
+    // still applying the inventory shift, the tick grid and the price bounds.
+    Quote compute_quote_bounds(double estimate, double bid, double ask, int timestamp);
     void process_fill(const Fill& fill, double true_prob_for_mtm);
 
     int inventory() const;

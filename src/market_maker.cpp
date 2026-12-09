@@ -24,6 +24,14 @@ Quote MarketMaker::compute_quote(double public_signal, int timestamp) {
 }
 
 Quote MarketMaker::compute_quote_at(double estimate, int timestamp) {
+    const double centre = clamp_probability(estimate);
+    const double half_spread = config_.base_spread / 2.0;
+    return compute_quote_bounds(estimate, centre - half_spread, centre + half_spread,
+                                timestamp);
+}
+
+Quote MarketMaker::compute_quote_bounds(double estimate, double bid, double ask,
+                                        int timestamp) {
     estimated_prob_ = clamp_probability(estimate);
 
     Quote quote;
@@ -31,18 +39,23 @@ Quote MarketMaker::compute_quote_at(double estimate, int timestamp) {
     quote.ask_size = config_.quote_size;
     quote.timestamp = timestamp;
 
-    const double half_spread = config_.base_spread / 2.0;
-    double quote_center = estimated_prob_;
-
     if (config_.mm_strategy == MMStrategy::INVENTORY_AWARE) {
         // Long inventory shifts quotes down so traders buy from the MM and
-        // reduce its position; short inventory shifts quotes up.
-        quote_center = clamp_probability(
-            estimated_prob_ - config_.inventory_aversion * inventory_);
+        // reduce its position; short inventory shifts quotes up. The shift is
+        // the one that moves the centre to clamp(estimate - k * inventory).
+        const double shift = clamp_probability(
+            estimated_prob_ - config_.inventory_aversion * inventory_) - estimated_prob_;
+        bid += shift;
+        ask += shift;
     }
 
-    quote.bid = clamp_probability(quote_center - half_spread);
-    quote.ask = clamp_probability(quote_center + half_spread);
+    if (config_.tick > 0.0) {
+        // Onto the price grid, away from the centre: never tighter than asked.
+        bid = std::floor(bid / config_.tick + 1e-7) * config_.tick;
+        ask = std::ceil(ask / config_.tick - 1e-7) * config_.tick;
+    }
+    quote.bid = clamp_probability(bid);
+    quote.ask = clamp_probability(ask);
 
     return quote;
 }
@@ -57,6 +70,10 @@ void MarketMaker::process_fill(const Fill& fill, double true_prob_for_mtm) {
     }
 
     fees_paid_ += config_.transaction_cost * fill.quantity;
+    if (config_.maker_fee_rate > 0.0) {
+        fees_paid_ += config_.maker_fee_rate * fill.quantity * fill.price *
+                      (1.0 - fill.price);
+    }
     realized_pnl_ = cash_ - fees_paid_;
     unrealized_pnl_ = inventory_ * true_prob_for_mtm;
 }

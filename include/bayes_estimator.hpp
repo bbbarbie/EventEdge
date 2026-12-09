@@ -37,6 +37,16 @@ public:
     void observe_signal(double biased_signal);
     void observe_flow(std::optional<Side> trader_side, const Quote& quote);
 
+    // E[p | the next arrival trades `side` against `quote`], under the
+    // current posterior. Falls back to mean() if that trade cannot happen.
+    double conditional_mean(Side side, const Quote& quote) const;
+    // Glosten-Milgrom quotes: the lowest ask with
+    //     ask - E[p | buy at ask] >= markup / 2
+    // and the highest bid with E[p | sell at bid] - bid >= markup / 2, found
+    // by bisection between the posterior mean and the price bounds. A side
+    // on which no price satisfies the condition is quoted at the bound.
+    Quote regret_free_quote(double markup) const;
+
     double mean() const;       // posterior mean of p
     double bias_mean() const;  // posterior mean of the MM's own bias
     double bias_sd() const;

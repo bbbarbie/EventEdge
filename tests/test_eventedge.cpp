@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "bayes_estimator.hpp"
+#include "crowd.hpp"
 #include "event_probability.hpp"
 #include "market_maker.hpp"
 #include "mm_signal.hpp"
@@ -759,6 +760,408 @@ void test_flow_likelihood_matches_elastic_traders() {
                BayesianEstimator::flow_likelihood(config, Side::SELL, quote, p), 0.003);
 }
 
+void test_flow_likelihood_matches_a_custom_trader_mix() {
+    // The trader mix is configuration now; the Bayesian likelihood must
+    // follow the same numbers the agents draw from.
+    SimConfig config = bayes_config();
+    config.informed_fraction = 0.35;
+    config.value_fraction = 0.05;
+    config.noise_trade_prob = 0.60;
+    config.min_edge = 0.005;
+    config.random_seed = 9;
+    const Quote quote = make_quote(0.55, 0.59);
+    const double p = 0.58;
+    TraderAgents agents(config);
+    std::mt19937 rng(78);
+    std::normal_distribution<double> pub(0.0, config.signal_noise_pub);
+    std::normal_distribution<double> priv(0.0, config.signal_noise_priv);
+    auto clamp = [](double x) { return std::min(0.99, std::max(0.01, x)); };
+    const int draws = 400000;
+    int buys = 0, sells = 0, noise = 0;
+    for (int t = 1; t <= draws; ++t) {
+        const auto order = agents.generate_order(t, clamp(p + pub(rng)), clamp(p + priv(rng)), quote);
+        if (order.has_value()) {
+            (order->side == Side::BUY ? buys : sells) += 1;
+            noise += order->trader_type == TraderType::NOISE ? 1 : 0;
+        }
+    }
+    CHECK_NEAR(static_cast<double>(buys) / draws,
+               BayesianEstimator::flow_likelihood(config, Side::BUY, quote, p), 0.003);
+    CHECK_NEAR(static_cast<double>(sells) / draws,
+               BayesianEstimator::flow_likelihood(config, Side::SELL, quote, p), 0.003);
+    CHECK_NEAR(static_cast<double>(noise) / draws, 0.60 * 0.60, 0.003);  // 60% arrive, 60% trade
+}
+
+void test_min_edge_gates_informed_orders() {
+    SimConfig config = test_config();
+    config.informed_fraction = 1.0;
+    config.min_edge = 0.05;
+    TraderAgents strict(config);
+    config.min_edge = 0.0;
+    TraderAgents eager(config);
+    const Quote quote = make_quote(0.58, 0.62);
+    // Signal 3c above the ask: enough with no edge requirement, not with 5c.
+    CHECK(!strict.generate_order(1, 0.60, 0.65, quote).has_value());
+    const auto order = eager.generate_order(1, 0.60, 0.65, quote);
+    CHECK(order.has_value() && order->side == Side::BUY);
+}
+
+void test_tick_rounds_quotes_away_from_the_centre() {
+    SimConfig config = test_config();
+    config.base_spread = 0.03;
+    config.tick = 0.01;
+    MarketMaker mm(config);
+    const Quote quote = mm.compute_quote_at(0.604, 1);  // 0.589 / 0.619 unrounded
+    CHECK_NEAR(quote.bid, 0.58, 1e-12);
+    CHECK_NEAR(quote.ask, 0.62, 1e-12);
+    // On-grid quotes are left where they are.
+    config.base_spread = 0.04;
+    MarketMaker exact(config);
+    const Quote same = exact.compute_quote_at(0.60, 1);
+    CHECK_NEAR(same.bid, 0.58, 1e-12);
+    CHECK_NEAR(same.ask, 0.62, 1e-12);
+}
+
+void test_maker_fee_scales_with_price_variance() {
+    SimConfig config = test_config();
+    config.maker_fee_rate = 0.0175;
+    MarketMaker mm(config);
+    OrderBook book;
+    book.update_quotes(make_quote(0.48, 0.52));
+    const auto fill = book.match_order(market_order(TraderType::NOISE, Side::SELL));
+    mm.process_fill(*fill, 0.5);
+    CHECK_NEAR(mm.fees_paid(), 0.0175 * 0.48 * 0.52, 1e-15);
+    CHECK_NEAR(mm.realized_pnl(), -0.48 - 0.0175 * 0.48 * 0.52, 1e-15);
+}
+
+// Sends an informed BUY arrival with the given edge and reports it filled.
+bool informed_buy(TraderAgents& agents, int t, double edge) {
+    const Quote quote = make_quote(0.48, 0.50);
+    const auto order = agents.generate_order(t, 0.50, 0.50 + edge, quote);
+    if (!order.has_value()) {
+        return false;
+    }
+    Fill fill;
+    fill.side = order->side;
+    fill.quantity = 1;
+    fill.trader_type = TraderType::INFORMED;
+    fill.mm_inventory_change = order->side == Side::BUY ? -1 : +1;
+    agents.record_fill(fill);
+    return true;
+}
+
+void test_informed_capacity_caps_the_position_but_allows_unwinding() {
+    SimConfig config = test_config();
+    config.informed_fraction = 1.0;
+    config.num_steps = 1000;
+    config.informed_capacity = 3;
+    TraderAgents agents(config);
+    int bought = 0;
+    for (int t = 1; t <= 10; ++t) {
+        bought += informed_buy(agents, t, 0.05) ? 1 : 0;
+    }
+    CHECK(bought == 3);
+    CHECK(agents.informed_position() == 3);
+    // A sell reduces the position, so it is allowed at the limit.
+    const auto sell = agents.generate_order(11, 0.50, 0.40, make_quote(0.48, 0.50));
+    CHECK(sell.has_value() && sell->side == Side::SELL);
+}
+
+void test_strategic_informed_takes_only_the_best_edges_when_capacity_is_scarce() {
+    SimConfig config = test_config();
+    config.informed_fraction = 1.0;
+    config.num_steps = 1000;
+    config.informed_capacity = 50;
+    config.informed_strategic = true;
+    TraderAgents agents(config);
+    // One-sided opportunities alternating between a 3c and a 9c edge: about
+    // 1000 arrivals for 50 units of capacity, so only the 9c ones qualify.
+    int small_taken = 0;
+    int large_taken = 0;
+    for (int t = 1; t <= 600; ++t) {
+        const bool large = t % 2 == 0;
+        const bool traded = informed_buy(agents, t, large ? 0.09 : 0.03);
+        (large ? large_taken : small_taken) += traded ? 1 : 0;
+    }
+    CHECK(small_taken == 0);
+    CHECK(large_taken > 10);
+    CHECK(agents.informed_position() <= 50);
+    // Capacity still to spare just before the close goes on anything with an edge.
+    TraderAgents late(config);
+    for (int t = 1; t <= 60; ++t) {
+        informed_buy(late, t, t % 2 == 0 ? 0.09 : 0.03);
+    }
+    CHECK(late.informed_position() < 30);
+    CHECK(informed_buy(late, 998, 0.03));
+}
+
+void test_strategic_informed_is_myopic_when_flow_is_two_sided() {
+    SimConfig config = test_config();
+    config.informed_fraction = 1.0;
+    config.num_steps = 1000;
+    config.informed_capacity = 5;
+    TraderAgents myopic(config);
+    config.informed_strategic = true;
+    TraderAgents strategic(config);
+    // Buys and sells alternate, so capacity is handed back as fast as it is used.
+    int differences = 0;
+    for (int t = 1; t <= 400; ++t) {
+        const double signal = t % 2 == 0 ? 0.56 : 0.42;
+        const Quote quote = make_quote(0.48, 0.50);
+        for (TraderAgents* agents : {&myopic, &strategic}) {
+            const auto order = agents->generate_order(t, 0.5, signal, quote);
+            if (order.has_value()) {
+                Fill fill;
+                fill.trader_type = TraderType::INFORMED;
+                fill.mm_inventory_change = order->side == Side::BUY ? -1 : +1;
+                agents->record_fill(fill);
+            }
+        }
+        // Compare after the warm-up in which the strategic desk only watches.
+        if (t > 60 && myopic.informed_position() != strategic.informed_position()) {
+            ++differences;
+        }
+    }
+    CHECK(differences == 0);
+}
+
+void test_gm_quote_prices_in_what_a_fill_reveals() {
+    SimConfig config = test_config();
+    config.prob_process = ProbProcess::LOGISTIC_MARTINGALE;
+    config.true_prob_init = 0.5;
+    config.informed_fraction = 0.3;
+    BayesianEstimator estimator(config, false);
+    estimator.predict();
+    estimator.observe_signal(0.5);
+    const double mean = estimator.mean();
+    const Quote zero = estimator.regret_free_quote(0.0);
+    CHECK(zero.bid < mean && mean < zero.ask);
+    // The fixed point: each quote equals the expected value given it is hit.
+    CHECK_NEAR(zero.ask, estimator.conditional_mean(Side::BUY, zero), 2e-4);
+    CHECK_NEAR(zero.bid, estimator.conditional_mean(Side::SELL, zero), 2e-4);
+    // A buy is good news about p, a sell bad news.
+    CHECK(estimator.conditional_mean(Side::BUY, zero) > mean);
+    CHECK(estimator.conditional_mean(Side::SELL, zero) < mean);
+    // A markup widens the quote by more than nothing and leaves that margin.
+    const Quote marked = estimator.regret_free_quote(0.02);
+    CHECK(marked.ask > zero.ask && marked.bid < zero.bid);
+    CHECK_NEAR(marked.ask - estimator.conditional_mean(Side::BUY, marked), 0.01, 2e-4);
+    // More informed flow means a wider zero-profit spread.
+    config.informed_fraction = 0.6;
+    BayesianEstimator crowded(config, false);
+    crowded.predict();
+    crowded.observe_signal(0.5);
+    const Quote wide = crowded.regret_free_quote(0.0);
+    CHECK(wide.ask - wide.bid > zero.ask - zero.bid);
+    // With nobody informed and nobody trading on value, there is nothing to
+    // price in and the zero-profit quote collapses onto the mean.
+    config.informed_fraction = 0.0;
+    config.value_fraction = 0.0;
+    BayesianEstimator benign(config, false);
+    benign.predict();
+    benign.observe_signal(0.5);
+    const Quote tight = benign.regret_free_quote(0.0);
+    CHECK_NEAR(tight.ask - tight.bid, 0.0, 2e-4);
+}
+
+void test_quote_bounds_apply_skew_and_tick() {
+    SimConfig config = test_config();
+    config.tick = 0.01;
+    MarketMaker mm(config);
+    const Quote quote = mm.compute_quote_bounds(0.50, 0.4875, 0.5125, 1);
+    CHECK_NEAR(quote.bid, 0.48, 1e-9);
+    CHECK_NEAR(quote.ask, 0.52, 1e-9);
+    // compute_quote_at is the same thing with a symmetric spread.
+    config.tick = 0.0;
+    config.base_spread = 0.06;
+    MarketMaker plain(config);
+    MarketMaker bounds(config);
+    const Quote a = plain.compute_quote_at(0.37, 1);
+    const Quote b = bounds.compute_quote_bounds(0.37, 0.34, 0.40, 1);
+    CHECK_NEAR(a.bid, b.bid, 1e-12);
+    CHECK_NEAR(a.ask, b.ask, 1e-12);
+}
+
+void test_event_schedule_carries_all_the_information() {
+    SimConfig config = test_config();
+    config.prob_process = ProbProcess::EVENT;
+    config.num_steps = 400;
+    config.event_news_count = 6.0;
+    config.event_news_share = 0.5;
+    config.event_scheduled_at = 0.25;
+    config.event_scheduled_share = 0.3;
+    for (std::uint32_t seed = 1; seed <= 30; ++seed) {
+        config.random_seed = seed;
+        const EventSchedule schedule = make_event_schedule(config);
+        double total = 0.0;
+        for (double v : schedule.variance) {
+            CHECK(v >= 0.0);
+            total += v;
+        }
+        CHECK_NEAR(total, 1.0, 1e-9);
+        CHECK(schedule.scheduled_step == 100);
+        CHECK(schedule.variance[100] >= 0.3);
+        // No news that day: its share trickles in instead of vanishing.
+        if (schedule.news_steps.empty()) {
+            CHECK_NEAR(schedule.variance[1], 0.7 / 400, 1e-12);
+        } else {
+            CHECK(schedule.variance[1] >= 0.2 / 400 - 1e-12);
+        }
+    }
+    CHECK_NEAR(normal_cdf_value(normal_quantile(0.3)), 0.3, 1e-9);
+}
+
+void test_event_process_resolves_and_is_a_martingale() {
+    SimConfig config = test_config();
+    config.prob_process = ProbProcess::EVENT;
+    config.true_prob_init = 0.30;
+    config.num_steps = 200;
+    config.event_news_count = 4.0;
+    config.event_news_share = 0.6;
+    const int runs = 4000;
+    double mid_sum = 0.0;
+    int yes = 0;
+    double largest_step = 0.0;
+    for (int run = 0; run < runs; ++run) {
+        config.random_seed = 1000 + run;
+        EventProbabilityProcess process(config);
+        double previous = process.true_prob();
+        for (int t = 1; t <= config.num_steps; ++t) {
+            process.step();
+            const double p = process.true_prob();
+            CHECK(p >= 0.0 && p <= 1.0);
+            largest_step = std::max(largest_step, std::abs(p - previous));
+            previous = p;
+            if (t == 100) {
+                mid_sum += p;
+            }
+        }
+        // The contract resolves: no coin flip is left for settlement.
+        const double last = process.true_prob();
+        CHECK(last == 0.0 || last == 1.0);
+        yes += last == 1.0 ? 1 : 0;
+        process.step();  // stepping past the close changes nothing
+        CHECK(process.true_prob() == last);
+    }
+    // E[p_t] = p_0 at every t, including the resolution. SE ~ 0.007.
+    CHECK_NEAR(mid_sum / runs, 0.30, 0.02);
+    CHECK_NEAR(static_cast<double>(yes) / runs, 0.30, 0.025);
+    CHECK(largest_step > 0.2);  // news arrives in jumps
+}
+
+void test_event_news_calendar_does_not_move_the_shocks() {
+    // The same seed with and without news uses the same score shocks: with
+    // no news share the path is identical whatever the news count.
+    SimConfig config = test_config();
+    config.prob_process = ProbProcess::EVENT;
+    config.num_steps = 100;
+    EventProbabilityProcess plain(config);
+    config.event_news_count = 9.0;  // share stays zero
+    EventProbabilityProcess counted(config);
+    for (int t = 1; t <= 100; ++t) {
+        plain.step();
+        counted.step();
+        CHECK(plain.true_prob() == counted.true_prob());
+    }
+}
+
+void test_informed_orders_scale_with_the_edge() {
+    SimConfig config = test_config();
+    config.informed_fraction = 1.0;
+    config.informed_size_edge = 0.01;
+    TraderAgents agents(config);
+    Quote quote = make_quote(0.48, 0.50);
+    quote.ask_size = 10;
+    quote.bid_size = 10;
+    const auto small = agents.generate_order(1, 0.5, 0.535, quote);   // 3.5c edge
+    CHECK(small.has_value() && small->quantity == 3);
+    const auto swept = agents.generate_order(2, 0.5, 0.80, quote);    // 30c edge
+    CHECK(swept.has_value() && swept->quantity == 10);                // the whole quote
+    config.informed_size_edge = 0.0;
+    TraderAgents unit(config);
+    const auto one = unit.generate_order(1, 0.5, 0.80, quote);
+    CHECK(one.has_value() && one->quantity == 1);
+}
+
+void test_crowd_book_is_never_crossed_and_is_fallible() {
+    SimConfig config = test_config();
+    config.crowd_makers = 8;
+    config.crowd_noise = 0.04;
+    config.crowd_persistence = 0.95;
+    config.crowd_spread = 0.03;
+    config.crowd_latency = 5;
+    config.tick = 0.01;
+    config.quote_size = 10;
+    Crowd crowd(config);
+    CHECK(crowd.size() == 8);
+    std::vector<double> history{0.5};
+    double squared_error = 0.0;
+    int two_sided = 0;
+    for (int t = 1; t <= 500; ++t) {
+        history.push_back(0.5);
+        const std::vector<Quote> quotes = crowd.quotes(history, t);
+        const Quote best = best_quote(quotes);
+        if (best.bid > 0.0 && best.ask < 1.0) {
+            CHECK(best.bid < best.ask);
+            ++two_sided;
+            const double mid = 0.5 * (best.bid + best.ask);
+            squared_error += (mid - 0.5) * (mid - 0.5);
+        }
+        for (const Quote& quote : quotes) {
+            // A matched order is gone; a live one is on the grid with size.
+            CHECK((quote.bid_size == 0) == (quote.bid == 0.0));
+            CHECK((quote.ask_size == 0) == (quote.ask == 1.0));
+        }
+    }
+    CHECK(two_sided > 400);
+    CHECK(crowd.internal_matches() > 0);   // opinions this far apart do cross
+    // The consensus is wrong, but by less than any one maker is.
+    const double rmse = std::sqrt(squared_error / two_sided);
+    CHECK(rmse > 0.002 && rmse < 0.04);
+    for (int i = 0; i < crowd.size(); ++i) {
+        CHECK(crowd.lag(i) >= 0 && crowd.lag(i) <= 5);
+        CHECK(crowd.half_spread(i) > 0.0);
+    }
+}
+
+void test_match_walk_takes_best_prices_first_and_stops_at_the_limit() {
+    std::vector<Quote> quotes;
+    for (double ask : {0.55, 0.52, 0.60}) {
+        Quote quote = make_quote(ask - 0.04, ask);
+        quote.ask_size = 4;
+        quote.bid_size = 4;
+        quotes.push_back(quote);
+    }
+    Quote pulled = make_quote(0.0, 1.0);  // nobody there
+    quotes.push_back(pulled);
+    std::mt19937 rng(1);
+    Order order = market_order(TraderType::INFORMED, Side::BUY, 10);
+    // Limit 0.56: takes 4 at 0.52, 4 at 0.55, and leaves the 0.60 alone.
+    const std::vector<Fill> fills = match_walk(order, quotes, 0.56, rng);
+    CHECK(fills.size() == 2);
+    CHECK(fills[0].mm_id == 1 && fills[0].quantity == 4);
+    CHECK_NEAR(fills[0].price, 0.52, 1e-12);
+    CHECK(fills[1].mm_id == 0 && fills[1].quantity == 4);
+    CHECK(fills[1].mm_inventory_change == -4);
+    // No limit: the remaining two come from the worst level.
+    const std::vector<Fill> all = match_walk(order, quotes, 1.0, rng);
+    CHECK(all.size() == 3 && all[2].mm_id == 2 && all[2].quantity == 2);
+    // A sell walks down the bids and respects a floor.
+    Order sell = market_order(TraderType::INFORMED, Side::SELL, 6);
+    const std::vector<Fill> sold = match_walk(sell, quotes, 0.50, rng);
+    CHECK(sold.size() == 2);
+    CHECK_NEAR(sold[0].price, 0.56, 1e-12);
+    CHECK(sold[0].mm_inventory_change == 4 && sold[1].quantity == 2);
+    // Equal prices share the flow over many orders.
+    std::vector<Quote> tied{make_quote(0.48, 0.52), make_quote(0.48, 0.52)};
+    int first = 0;
+    Order one = market_order(TraderType::NOISE, Side::BUY, 1);
+    for (int i = 0; i < 2000; ++i) {
+        first += match_walk(one, tied, 1.0, rng)[0].mm_id == 0 ? 1 : 0;
+    }
+    CHECK(first > 900 && first < 1100);
+}
+
 void test_best_quote_and_routing() {
     const std::vector<Quote> quotes{make_quote(0.50, 0.56), make_quote(0.52, 0.55)};
     const Quote inside = best_quote(quotes);
@@ -967,6 +1370,21 @@ int main() {
     test_bayes_rejects_additive_process();
     test_noise_trade_probability_elasticity();
     test_flow_likelihood_matches_elastic_traders();
+    test_flow_likelihood_matches_a_custom_trader_mix();
+    test_min_edge_gates_informed_orders();
+    test_tick_rounds_quotes_away_from_the_centre();
+    test_maker_fee_scales_with_price_variance();
+    test_informed_capacity_caps_the_position_but_allows_unwinding();
+    test_strategic_informed_takes_only_the_best_edges_when_capacity_is_scarce();
+    test_strategic_informed_is_myopic_when_flow_is_two_sided();
+    test_gm_quote_prices_in_what_a_fill_reveals();
+    test_quote_bounds_apply_skew_and_tick();
+    test_event_schedule_carries_all_the_information();
+    test_event_process_resolves_and_is_a_martingale();
+    test_event_news_calendar_does_not_move_the_shocks();
+    test_informed_orders_scale_with_the_edge();
+    test_crowd_book_is_never_crossed_and_is_fallible();
+    test_match_walk_takes_best_prices_first_and_stops_at_the_limit();
     test_best_quote_and_routing();
     test_routing_splits_ties_evenly();
     test_two_mm_accounting_conserves();
